@@ -1,3 +1,9 @@
+- date: '2026-11-30'
+  title: New preprint on rapid field tissue collection
+  summary: "[Jon Turkus](/peoplepages/JonT/) led a [bioRxiv preprint](https://doi.org/10.64898/2026.11.28.769293) describing an open-source kit for rapid, replicated field tissue collection at population scale, with design files and protocols openly available. The work is also documented on the lab's [rapid field sampling](/rapidfieldsampling/) page. Coauthor: [James Schnable](/peoplepages/jschnable/)."
+  people:
+    - /peoplepages/JonT/
+    - /peoplepages/jschnable/
 - date: '2026-09-29'
   title: James Schnable receives 2026 Omtvedt Innovation Award for Research
   image: /images/News_Images/OmtvedtAward2026.png

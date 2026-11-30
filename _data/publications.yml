@@ -1,3 +1,25 @@
+- id: 2026-j-rapid-replicated-field-tissue
+  year: 2026
+  title: Rapid, replicated field tissue collection for population-scale plant omics.
+  authors:
+  - name: Turkus J
+    member_id: turkus-jon
+  - name: Schnable JC
+    member_id: schnable-james
+  status: preprint
+  type: preprint
+  journal: bioRxiv
+  doi: 10.64898/2026.11.28.769293
+  url: https://doi.org/10.64898/2026.11.28.769293
+  notes:
+  - bioRxiv: 10.64898/2026.11.28.769293
+  first_author_is_lab_member: true
+  lab_author_count: 2
+  tags:
+  - sorghum
+  - transcriptomics
+  - engineering
+  - review-methods
 - id: 2026-jm-embeddings-sorghum-leaf-disease
   year: 2026
   title: Embeddings from standardized sorghum leaf images capture variation in disease response that human scoring misses.
