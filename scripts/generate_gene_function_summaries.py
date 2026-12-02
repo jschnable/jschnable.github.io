@@ -34,6 +34,7 @@ import json
 import re
 import shutil
 import sqlite3
+import sys
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -60,12 +61,29 @@ SPECIES = (
     SpeciesConfig("maize", "Maize", "zea_mays", "B73 RefGen_v5 (Zm-B73-REFERENCE-NAM-5.0)"),
     SpeciesConfig("sorghum", "Sorghum", "sorghum_bicolor", "BTx623 v5.1 (Phytozome)"),
     SpeciesConfig("rice", "Rice", "oryza_sativa", "IRGSP-1.0"),
+    SpeciesConfig("setaria", "Setaria", "setaria_italica", "Setaria italica v2.2 (Phytozome)"),
 )
 # Region search covers assembled chromosomes; unplaced scaffolds are left out.
 CHROMOSOME = re.compile(r"^(chr)?0*(\d+)$", re.I)
+SETARIA_CHROMOSOME = re.compile(r"^scaffold_([1-9])$", re.I)
+
+
+def chromosome_number(species: str, chrom: str) -> int | None:
+    if species == "setaria_italica":
+        m = SETARIA_CHROMOSOME.match(chrom or "")
+        return int(m.group(1)) if m else None
+    m = CHROMOSOME.match(chrom or "")
+    return int(m.group(2)) if m else None
 # Template prompt families -> evidence basis; model-written summaries split on direct literature.
-TEMPLATE_EVIDENCE = {"no_evidence_template": "none", "transposable_element_template": "te",
-                     "non_protein_coding_template": "npc"}
+TEMPLATE_EVIDENCE = {
+    "no_evidence_template": "none",
+    "template:no_evidence": "none",
+    "transposable_element_template": "te",
+    "template:transposable_element": "te",
+    "non_protein_coding_template": "npc",
+    "template:non_protein_coding": "npc",
+}
+MODEL_PROFILES = {"direct_evidence_packet", "model_round1", "model_round2"}
 KEY_OF = {c.species: c.key for c in SPECIES}
 
 # Lower rank wins when one name reaches the same gene through several sources.
@@ -75,8 +93,9 @@ TYPE_RANK = {"gene model ID": 0, "other gene model ID": 1, "transcript ID": 2, "
 ALIAS_TYPES = {"gene_symbol": "gene symbol", "maizegdb_locus_synonym": "synonym",
                "literature_mined_name": "literature name"}
 NAMESPACE_TYPES = [
-    (re.compile(r"^(B73_RefGen_v\d|B73_v5_pre_ab_gene_model|Zea_mays_B73_v5|Sorghum_bicolor_v[\d_]+|MSU_ID|MSU_locus|"
-                r"RAP_locus|ancestor_identifier|curated_source_gene_model)$"), "other gene model ID"),
+    (re.compile(r"^(B73_RefGen_v\d|B73_v5_pre_ab_gene_model|Zea_mays_B73_v5|Sorghum_bicolor_v[\d_]+|"
+                r"Setaria_italica_v[\d_]+|Setaria_italica_ensembl_v\d+|Setaria_viridis_v[\d_]+|"
+                r"MSU_ID|MSU_locus|RAP_locus|ancestor_identifier|curated_source_gene_model)$"), "other gene model ID"),
     (re.compile(r"^(canonical_transcript|RAP_transcript)$"), "transcript ID"),
     (re.compile(r"^(EntrezGene|locus_tag)$"), "NCBI gene ID"),
     (re.compile(r"^(UniProt|Uniprot/)"), "UniProt accession"),
@@ -137,7 +156,7 @@ def load_genes(conn: sqlite3.Connection, root: Path, species: str) -> dict[str, 
             raise SystemExit(f"more than one active summary for {species} {gid}")
         if profile in TEMPLATE_EVIDENCE:
             evidence = TEMPLATE_EVIDENCE[profile]
-        elif profile == "direct_evidence_packet":
+        elif profile in MODEL_PROFILES:
             evidence = "lit" if gid in with_literature else "inferred"
         else:
             raise SystemExit(f"unknown synthesis profile {profile!r} for {species} {gid}")
@@ -145,13 +164,13 @@ def load_genes(conn: sqlite3.Connection, root: Path, species: str) -> dict[str, 
                       "e": evidence}
         if chrom and start is not None and end is not None:
             genes[gid]["l"] = [str(chrom), int(start), int(end), strand or ""]
-    for gid, path in conn.execute("select gene_id, packet_path from evidence_packets where species=?", (species,)):
-        if gid not in genes or not path:
-            continue
-        p = Path(path) if Path(path).is_absolute() else root / path
-        m = NAME_LINE.search(p.read_text(encoding="utf-8")[:4000]) if p.exists() else None
-        if m and m.group(1).lower() != gid.lower():
-            genes[gid]["n"] = m.group(1)
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    from geneannot_v2.evidence.packet_builder import preferred_summary_names_for_species
+
+    for gid, name in preferred_summary_names_for_species(conn, species, genes.keys()).items():
+        if gid in genes:
+            genes[gid]["n"] = name
     return genes
 
 
@@ -286,15 +305,15 @@ def main() -> int:
 
         by_chrom: dict[str, list] = defaultdict(list)
         for gid, g in genes.items():
-            if g.get("l") and CHROMOSOME.match(g["l"][0]):
+            if g.get("l") and chromosome_number(c.species, g["l"][0]) is not None:
                 chrom, start, end, _ = g["l"]
                 by_chrom[chrom].append([gid, start, end, g["n"], g["p"]])
         chromosomes = []
         region_bytes = 0
-        for chrom in sorted(by_chrom, key=lambda x: int(CHROMOSOME.match(x).group(2))):
+        for chrom in sorted(by_chrom, key=lambda x: chromosome_number(c.species, x) or 0):
             rows = sorted(by_chrom[chrom], key=lambda r: (r[1], r[2], r[0]))
             region_bytes += write_gz(out / c.key / "region" / f"{chrom}.json.gz", rows)
-            chromosomes.append({"name": chrom, "label": f"Chr{int(CHROMOSOME.match(chrom).group(2)):02d}",
+            chromosomes.append({"name": chrom, "label": f"Chr{chromosome_number(c.species, chrom):02d}",
                                 "genes": len(rows), "max_end": max(r[2] for r in rows)})
         ambiguous = sum(1 for g in names.values() if len(g) > 1)
         meta = {"key": c.key, "label": c.label, "species": c.species, "gene_count": len(genes),
@@ -303,7 +322,7 @@ def main() -> int:
                 "genes_with_orthologs": sum(1 for g in genes.values() if g.get("o")),
                 "gene_shards": len(shards), "lookup_buckets": len(buckets), "assembly": c.assembly,
                 "chromosomes": chromosomes, "genes_without_chromosome_position":
-                    sum(1 for g in genes.values() if not (g.get("l") and CHROMOSOME.match(g["l"][0]))),
+                    sum(1 for g in genes.values() if not (g.get("l") and chromosome_number(c.species, g["l"][0]) is not None)),
                 "gene_bytes": gene_bytes, "lookup_bytes": lookup_bytes, "region_bytes": region_bytes}
         meta_species.append(meta)
         print(f"{c.label}: {meta['gene_count']} genes, {meta['lookup_count']} names ({ambiguous} ambiguous), "

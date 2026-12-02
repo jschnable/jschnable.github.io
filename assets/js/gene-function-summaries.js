@@ -24,6 +24,11 @@
       database: "RAP-DB",
       url: function (id) { return `https://rapdb.dna.affrc.go.jp/locus/?name=${encodeURIComponent(id)}`; },
     },
+    setaria: {
+      label: "Setaria",
+      database: "Phytozome",
+      url: function (id) { return `https://phytozome-next.jgi.doe.gov/report/gene/Sitalica_v2_2/${encodeURIComponent(id)}`; },
+    },
   };
   const evidenceText = {
     lit: "Based on published studies of this gene",
@@ -34,7 +39,7 @@
   };
   const pageTitle = document.title;
   const MAX_REGION_ROWS = 2000;
-  const orthologOrder = ["maize", "sorghum", "rice"];
+  const orthologOrder = ["maize", "sorghum", "rice", "setaria"];
 
   const form = document.getElementById("maize-synth-form");
   const speciesSelect = document.getElementById("maize-synth-species");
@@ -197,7 +202,9 @@
   // Exact name first; then transcript/isoform accessions reduced to their gene model.
   async function resolveName(species, normalized) {
     const candidates = [normalized];
-    const dotted = normalized.match(/^(.*)\.(\d+)$/); // Sobic.001G195100.1
+    const dottedPeptide = normalized.match(/^(.*)\.\d+\.p$/); // Seita.1G000100.1.p
+    if (dottedPeptide) candidates.push(dottedPeptide[1]);
+    const dotted = normalized.match(/^(.*)\.(\d+)$/); // Sobic.001G195100.1, Seita.1G000100.1
     if (dotted) candidates.push(dotted[1]);
     const underscored = normalized.match(/^(.*)_[tp]\d+$/); // Zm00001eb000010_T001
     if (underscored) candidates.push(underscored[1]);
@@ -480,7 +487,7 @@
     const blob = new Blob([lines.join("\n") + "\n"], { type: "text/tab-separated-values" });
     const link = el("a", {
       href: URL.createObjectURL(blob),
-      download: `${species}_chr${chrom}_${parsePosition(region.start.value)}-${parsePosition(region.end.value)}_genes.tsv`,
+      download: `${species}_${chromosomeLabel(species, chrom).toLowerCase()}_${parsePosition(region.start.value)}-${parsePosition(region.end.value)}_genes.tsv`,
     });
     document.body.append(link);
     link.click();

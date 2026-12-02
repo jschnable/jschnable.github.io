@@ -4,7 +4,7 @@ title: "Gene Function Summaries"
 permalink: /tools/gene-function-summaries/
 ---
 
-<p>Search maize, sorghum, and rice gene summaries by gene name, gene model ID, or genomic region.
+<p>Search maize, sorghum, rice, and Setaria gene summaries by gene name, gene model ID, or genomic region.
 Results include function summaries, supporting papers, and ortholog information where available.
 The <a href="https://github.com/jschnable/gene-function-data">gene function dataset</a> is also
 available for download and programmatic access.</p>
@@ -28,11 +28,12 @@ available for download and programmatic access.</p>
           <option value="maize" selected>Maize</option>
           <option value="rice">Rice</option>
           <option value="sorghum">Sorghum</option>
+          <option value="setaria">Setaria</option>
         </select>
 
         <label for="maize-synth-query">Gene model ID or gene name</label>
         <div class="maize-synth-input-row">
-          <input id="maize-synth-query" name="query" type="search" autocomplete="off" spellcheck="false" placeholder="Zm00001eb237930, GRMZM2G120408, Sobic.001G000100, Os01g0100100">
+          <input id="maize-synth-query" name="query" type="search" autocomplete="off" spellcheck="false" placeholder="Zm00001eb237930, Sobic.001G000100, Os01g0100100, Seita.4G022400">
           <button type="submit">Search</button>
         </div>
       </form>
@@ -47,6 +48,7 @@ available for download and programmatic access.</p>
             <option value="maize" selected>Maize</option>
             <option value="sorghum">Sorghum</option>
             <option value="rice">Rice</option>
+            <option value="setaria">Setaria</option>
           </select>
         </div>
         <div>
