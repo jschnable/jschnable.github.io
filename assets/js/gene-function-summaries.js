@@ -481,7 +481,9 @@
         const li = el("li", {}, [
           el("strong", { text: `${label}: ` }),
           makeGeneLink(spKey, ogid, oname && oname !== ogid ? `${oname} (${ogid})` : ogid),
+          otier ? document.createTextNode(" ") : null,
           otier ? el("span", { class: "maize-synth-mini-pill", text: orthoTierLabels[otier] || otier }) : null,
+          evPill ? document.createTextNode(" ") : null,
           evPill,
           document.createTextNode(ophrase ? ` — ${ophrase}` : ""),
         ]);

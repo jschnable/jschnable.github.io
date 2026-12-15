@@ -613,9 +613,9 @@ def main(argv: list[str] | None = None) -> int:
 
     pagefind_bytes = 0
     has_pagefind = False
+    pf_out = out / "pagefind"
     if pf_fh is not None and pf_tmp is not None:
         pf_fh.close()
-        pf_out = out / "pagefind"
         if pf_out.exists():
             shutil.rmtree(pf_out)
         print("Building Pagefind full-text search index...", flush=True)
@@ -627,6 +627,10 @@ def main(argv: list[str] | None = None) -> int:
         pagefind_bytes = sum(p.stat().st_size for p in pf_out.rglob("*") if p.is_file())
         has_pagefind = True
         print(f"Pagefind index built: {pagefind_bytes / 1e6:.1f} MB in {pf_out}", flush=True)
+    elif (pf_out / "pagefind.js").is_file():
+        pagefind_bytes = sum(p.stat().st_size for p in pf_out.rglob("*") if p.is_file())
+        has_pagefind = True
+        print(f"Preserving existing Pagefind index: {pagefind_bytes / 1e6:.1f} MB in {pf_out}", flush=True)
 
     metadata = {
         "format_version": FORMAT_VERSION,
