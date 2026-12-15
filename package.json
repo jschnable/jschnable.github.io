@@ -9,6 +9,7 @@
     "optimize:image": "node scripts/optimize-image.js"
   },
   "devDependencies": {
+    "pagefind": "^1.6.0",
     "sharp": "^0.33.2"
   }
 }

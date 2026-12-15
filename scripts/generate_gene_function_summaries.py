@@ -1,28 +1,19 @@
 #!/usr/bin/env python3
-"""Generate static gene function summary assets for the website tool (GeneAnnotation v2).
+"""Generate static gene function summary assets (FORMAT_VERSION = 3) for the website tool.
 
-Reads the GeneAnnotation_v2 database (active summaries, gene names, key papers, Dias et al. 2025
-syntenic orthologs) and the key-paper author cache, and writes gzipped JSON into a checkout of the
-separate data repository jschnable/gene-function-data (default: a sibling of this repository), which
-GitHub Pages serves at https://schnablelab.org/gene-function-data/. Publish it with
-scripts/publish_gene_function_data.sh; the data are kept out of this repository's history.
+Reads GeneAnnotation_v2 SQLite across all 6 species (Maize, Sorghum, Rice, Setaria,
+Arabidopsis, Chlamydomonas) and emits compact gzipped JSON shards + symbol autocomplete
++ optional Pagefind static full-text search index into `--output-dir` (suitable for
+Cloudflare R2 `data.schnablelab.org` or GitHub Pages `gene-function-data`):
 
-  metadata.json                            plain JSON: version, counts, bucket/shard counts
-  <species>/lookup/NN.json.gz              name index, LOOKUP_BUCKETS buckets
-  <species>/genes/NNN.json.gz              gene records, GENE_SHARDS shards
-  <species>/region/<chromosome>.json.gz    genes on one chromosome sorted by start (region search):
-                                           [[gene_id, start, end, name, phrase], ...]
-
-Buckets and shards are chosen with 32-bit FNV-1a (UTF-8) modulo the count, mirrored in
-assets/js/gene-function-summaries.js. A lookup bucket holds
-  {"n": {exact lowercase name: [[gene_id, label, type], ...]},
-   "c": {punctuation-free name: [[gene_id, label, type], ...]}}
-where "c" only lists keys that differ from an exact key. A name with several genes is kept as a list
-(the page offers a choice). A gene record is
-  {"n": preferred name, "p": phrase, "s": sentence, "a": abstract,
-   "e": evidence basis (lit | inferred | none | te | npc), "l": [chromosome, start, end, strand],
-   "k": [[authors, year, title, journal, doi, pmid, category, reason], ...],
-   "o": {species key: [[gene_id, name, phrase], ...]}}
+  metadata.json                            release metadata, species stats, counts
+  <species>/lookup/NN.json.gz              FNV-1a name lookup buckets
+  <species>/genes/NNN.json.gz              FNV-1a gene records (summary, evidence,
+                                           location, key papers, 6-species orthologs,
+                                           expression highlights, domains, pathways)
+  <species>/region/<chromosome>.json.gz    [[gene_id, start, end, name, phrase, tier], ...]
+  <species>/autocomplete.json.gz           [[name, gene_id, phrase, tier], ...]
+  pagefind/                                chunked static full-text search index
 """
 
 from __future__ import annotations
@@ -34,19 +25,20 @@ import json
 import re
 import shutil
 import sqlite3
+import subprocess
 import sys
+import tempfile
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-FORMAT_VERSION = 2
+FORMAT_VERSION = 3
 LOOKUP_BUCKETS = 64
 GENE_SHARDS = 128
 DEFAULT_V2 = Path(__file__).resolve().parents[2] / "GeneAnnotation_v2"
 DEFAULT_OUTPUT_DIR = Path(__file__).resolve().parents[2] / "gene-function-data"
-NAME_LINE = re.compile(r"^- Name to use in summaries: `([^`]+)`", re.M)
-ORTHOLOG_SOURCE = "Dias et al. 2025 PGSGS synteny"
+PAGEFIND_BUILDER = Path(__file__).resolve().with_name("build_pagefind_index.mjs")
 
 
 @dataclass(frozen=True)
@@ -62,19 +54,24 @@ SPECIES = (
     SpeciesConfig("sorghum", "Sorghum", "sorghum_bicolor", "BTx623 v5.1 (Phytozome)"),
     SpeciesConfig("rice", "Rice", "oryza_sativa", "IRGSP-1.0"),
     SpeciesConfig("setaria", "Setaria", "setaria_italica", "Setaria italica v2.2 (Phytozome)"),
+    SpeciesConfig("arabidopsis", "Arabidopsis", "arabidopsis_thaliana", "TAIR10 / Araport11"),
+    SpeciesConfig("chlamydomonas", "Chlamydomonas", "chlamydomonas_reinhardtii", "v6.1 (Phytozome)"),
 )
-# Region search covers assembled chromosomes; unplaced scaffolds are left out.
-CHROMOSOME = re.compile(r"^(chr)?0*(\d+)$", re.I)
-SETARIA_CHROMOSOME = re.compile(r"^scaffold_([1-9])$", re.I)
+KEY_OF = {c.species: c.key for c in SPECIES}
+
+CHROMOSOME_RE = re.compile(r"^(?:chromosome_?|chrom|chr)?0*(\d+)$", re.I)
+SETARIA_CHROM_RE = re.compile(r"^scaffold_([1-9])$", re.I)
 
 
 def chromosome_number(species: str, chrom: str) -> int | None:
+    c = (chrom or "").strip()
     if species == "setaria_italica":
-        m = SETARIA_CHROMOSOME.match(chrom or "")
+        m = SETARIA_CHROM_RE.match(c)
         return int(m.group(1)) if m else None
-    m = CHROMOSOME.match(chrom or "")
-    return int(m.group(2)) if m else None
-# Template prompt families -> evidence basis; model-written summaries split on direct literature.
+    m = CHROMOSOME_RE.match(c)
+    return int(m.group(1)) if m else None
+
+
 TEMPLATE_EVIDENCE = {
     "no_evidence_template": "none",
     "template:no_evidence": "none",
@@ -83,26 +80,47 @@ TEMPLATE_EVIDENCE = {
     "non_protein_coding_template": "npc",
     "template:non_protein_coding": "npc",
 }
-MODEL_PROFILES = {"direct_evidence_packet", "model_round1", "model_round2"}
-KEY_OF = {c.species: c.key for c in SPECIES}
 
-# Lower rank wins when one name reaches the same gene through several sources.
-TYPE_RANK = {"gene model ID": 0, "other gene model ID": 1, "transcript ID": 2, "preferred name": 3,
-             "gene symbol": 4, "synonym": 5, "literature name": 6, "NCBI gene ID": 7, "UniProt accession": 8,
-             "RefSeq accession": 9, "identifier": 10}
-ALIAS_TYPES = {"gene_symbol": "gene symbol", "maizegdb_locus_synonym": "synonym",
-               "literature_mined_name": "literature name"}
+TYPE_RANK = {
+    "gene model ID": 0,
+    "other gene model ID": 1,
+    "transcript ID": 2,
+    "preferred name": 3,
+    "gene symbol": 4,
+    "synonym": 5,
+    "literature name": 6,
+    "NCBI gene ID": 7,
+    "UniProt accession": 8,
+    "RefSeq accession": 9,
+    "identifier": 10,
+}
+ALIAS_TYPES = {
+    "gene_symbol": "gene symbol",
+    "maizegdb_locus_synonym": "synonym",
+    "literature_mined_name": "literature name",
+}
 NAMESPACE_TYPES = [
-    (re.compile(r"^(B73_RefGen_v\d|B73_v5_pre_ab_gene_model|Zea_mays_B73_v5|Sorghum_bicolor_v[\d_]+|"
-                r"Setaria_italica_v[\d_]+|Setaria_italica_ensembl_v\d+|Setaria_viridis_v[\d_]+|"
-                r"MSU_ID|MSU_locus|RAP_locus|ancestor_identifier|curated_source_gene_model)$"), "other gene model ID"),
-    (re.compile(r"^(canonical_transcript|RAP_transcript)$"), "transcript ID"),
+    (
+        re.compile(
+            r"^(B73_RefGen_v\d|B73_v5_pre_ab_gene_model|Zea_mays_B73_v5|Sorghum_bicolor_v[\d_]+|"
+            r"Setaria_italica_v[\d_]+|Setaria_italica_ensembl_v\d+|Setaria_viridis_v[\d_]+|"
+            r"MSU_ID|MSU_locus|RAP_locus|TAIR_locus|Araport|Phytozome|Cre_v\d+|"
+            r"ancestor_identifier|curated_source_gene_model)$"
+        ),
+        "other gene model ID",
+    ),
+    (re.compile(r"^(canonical_transcript|RAP_transcript|transcript)$"), "transcript ID"),
     (re.compile(r"^(EntrezGene|locus_tag)$"), "NCBI gene ID"),
     (re.compile(r"^(UniProt|Uniprot/)"), "UniProt accession"),
     (re.compile(r"^RefSeq"), "RefSeq accession"),
     (re.compile(r"^(gene_symbol|locus_symbol)$"), "gene symbol"),
-    (re.compile(r"^(locus_name|MaizeGDB_locus_name|gene_name|NCBI_gene_synonym|Uniprot_gn_trans_name|"
-                r"EntrezGene_trans_name)$"), "synonym"),
+    (
+        re.compile(
+            r"^(locus_name|MaizeGDB_locus_name|gene_name|NCBI_gene_synonym|Uniprot_gn_trans_name|"
+            r"EntrezGene_trans_name)$"
+        ),
+        "synonym",
+    ),
 ]
 
 
@@ -136,51 +154,61 @@ def fnv1a(value: str) -> int:
 def write_gz(path: Path, payload: object) -> int:
     path.parent.mkdir(parents=True, exist_ok=True)
     raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    data = gzip.compress(raw, compresslevel=9, mtime=0)  # mtime=0: byte-stable output
+    data = gzip.compress(raw, compresslevel=9, mtime=0)
     path.write_bytes(data)
     return len(data)
 
 
-def load_genes(conn: sqlite3.Connection, root: Path, species: str) -> dict[str, dict]:
-    with_literature = {r[0] for r in conn.execute(
-        "select distinct gene_id from paper_function_statements where species=? and active=1 and gene_id<>''",
-        (species,))}
-    genes = {}
-    for gid, phrase, sentence, abstract, profile, chrom, start, end, strand in conn.execute(
-            "select s.gene_id, s.function_phrase, s.function_sentence, s.annotation_abstract, s.synthesis_profile, "
-            "g.chromosome, g.start, g.end, g.strand "
-            "from gene_syntheses s join genes g on g.species=s.species and g.gene_id=s.gene_id "
-            "where s.species=? and s.active=1 and coalesce(s.function_phrase,'')<>'' order by s.gene_id",
-            (species,)):
-        if gid in genes:
-            raise SystemExit(f"more than one active summary for {species} {gid}")
-        if profile in TEMPLATE_EVIDENCE:
-            evidence = TEMPLATE_EVIDENCE[profile]
-        elif profile in MODEL_PROFILES:
-            evidence = "lit" if gid in with_literature else "inferred"
-        else:
-            raise SystemExit(f"unknown synthesis profile {profile!r} for {species} {gid}")
-        genes[gid] = {"n": "", "p": clean(phrase), "s": clean(sentence), "a": (abstract or "").strip(),
-                      "e": evidence}
-        if chrom and start is not None and end is not None:
-            genes[gid]["l"] = [str(chrom), int(start), int(end), strand or ""]
-    if str(root) not in sys.path:
-        sys.path.insert(0, str(root))
-    from geneannot_v2.evidence.packet_builder import preferred_summary_names_for_species
-
-    for gid, name in preferred_summary_names_for_species(conn, species, genes.keys()).items():
-        if gid in genes:
-            genes[gid]["n"] = name
-    return genes
+def _classify_web_evidence(
+    *,
+    prompt_version: str,
+    profile: str,
+    n_pri: int,
+    n_tot: int,
+    has_ortho_lit: bool,
+    n_supp: int = 0,
+) -> str:
+    pv = (prompt_version or "").lower()
+    pr = (profile or "").lower()
+    if pr in TEMPLATE_EVIDENCE:
+        return TEMPLATE_EVIDENCE[pr]
+    if "no_evidence_template" in pv:
+        return "none"
+    if "transposable_element_template" in pv:
+        return "te"
+    if "non_protein_coding_template" in pv:
+        return "npc"
+    if n_pri > 0:
+        return "lit"
+    if n_supp > 0:
+        return "supp"
+    if n_tot > 0:
+        return "bg_lit"
+    if has_ortho_lit:
+        return "ortho"
+    return "inferred"
 
 
 def load_names(conn: sqlite3.Connection, species: str, genes: dict[str, dict]) -> dict[str, dict[str, tuple]]:
-    """norm name -> {gene_id: (label, type)}; QC-rejected/ambiguous names never resolve (as the export)."""
     qc: dict[str, set[str] | None] = {}
     for name_norm, decision, accepted in conn.execute(
-            "select name_norm, decision, accepted_gene_ids_json from gene_mapping_qc_decisions where species=?",
-            (species,)):
+        "SELECT name_norm, decision, accepted_gene_ids_json FROM gene_mapping_qc_decisions WHERE species = ?",
+        (species,),
+    ):
         qc[norm_key(name_norm)] = set(json.loads(accepted or "[]")) if decision == "accepted_alias" else None
+    try:
+        for name_key, action, accepted in conn.execute(
+            "SELECT name_key, action, accepted_gene_ids_json FROM name_overrides "
+            "WHERE species = ? AND active = 1 AND scope = 'global'",
+            (species,),
+        ):
+            nk = norm_key(name_key)
+            if action == "accept_alias":
+                qc[nk] = set(json.loads(accepted or "[]"))
+            elif action in ("reject_non_name", "mark_ambiguous", "reject"):
+                qc[nk] = None
+    except sqlite3.OperationalError:
+        pass
 
     def allowed(name: str, gid: str) -> bool:
         k = norm_key(name)
@@ -189,21 +217,30 @@ def load_names(conn: sqlite3.Connection, species: str, genes: dict[str, dict]) -
     raw: list[tuple[str, str, str]] = []
     for gid, g in genes.items():
         raw.append((gid, gid, "gene model ID"))
-        if g["n"]:
+        if g["n"] and g["n"] != gid:
             raw.append((g["n"], gid, "preferred name"))
-    for gid, ident, ns in conn.execute("select gene_id, identifier, namespace from gene_identifiers where species=? "
-                                       "and coalesce(identifier,'')<>''", (species,)):
+    for gid, ident, ns in conn.execute(
+        "SELECT gene_id, identifier, namespace FROM gene_identifiers WHERE species = ? AND COALESCE(identifier, '') <> ''",
+        (species,),
+    ):
         raw.append((ident, gid, namespace_type(ns)))
-    for to_gid, from_gid, ns in conn.execute("select to_gene_id, from_gene_id, from_namespace from gene_model_mappings "
-                                             "where species=? and active=1 and coalesce(from_gene_id,'')<>''",
-                                             (species,)):
+    for to_gid, from_gid, ns in conn.execute(
+        "SELECT to_gene_id, from_gene_id, from_namespace FROM gene_model_mappings "
+        "WHERE species = ? AND active = 1 AND COALESCE(from_gene_id, '') <> ''",
+        (species,),
+    ):
         raw.append((from_gid, to_gid, namespace_type(ns)))
-    for gid, alias, atype in conn.execute("select gene_id, alias, alias_type from gene_aliases where species=?",
-                                          (species,)):
+    for gid, alias, atype in conn.execute(
+        "SELECT gene_id, alias, alias_type FROM gene_aliases WHERE species = ?",
+        (species,),
+    ):
         if allowed(alias, gid):
             raw.append((alias, gid, ALIAS_TYPES.get(atype, "synonym")))
-    for gid, name in conn.execute("select gene_id, name from gene_name_mappings where species=? and active=1 "
-                                  "and mapping_status='unique' and coalesce(gene_id,'')<>''", (species,)):
+    for gid, name in conn.execute(
+        "SELECT gene_id, name FROM gene_name_mappings WHERE species = ? AND active = 1 "
+        "AND mapping_status = 'unique' AND COALESCE(gene_id, '') <> ''",
+        (species,),
+    ):
         if allowed(name, gid):
             raw.append((name, gid, "literature name"))
 
@@ -223,9 +260,12 @@ def load_names(conn: sqlite3.Connection, species: str, genes: dict[str, dict]) -
 def load_key_papers(conn: sqlite3.Connection, species: str, authors: dict[str, dict]) -> dict[str, list]:
     out: dict[str, list] = defaultdict(list)
     for gid, pid, pmid, method, category, reason, title, year, journal, doi in conn.execute(
-            "select k.gene_id, k.paper_id, k.pmid, k.method, k.category, k.reason, p.title, p.publication_year, "
-            "p.journal, p.doi from gene_key_papers k left join papers p on p.paper_id=k.paper_id "
-            "where k.species=? order by k.gene_id, k.rank", (species,)):
+        "SELECT k.gene_id, k.paper_id, COALESCE(k.pmid, p.pmid, ''), k.method, k.category, k.reason, "
+        "p.title, p.publication_year, p.journal, p.doi "
+        "FROM gene_key_papers k LEFT JOIN papers p ON p.paper_id = k.paper_id "
+        "WHERE k.species = ? ORDER BY k.gene_id, k.rank",
+        (species,),
+    ):
         a = authors.get(pid) or {}
         n = int(a.get("n_authors") or 0)
         if n == 1:
@@ -236,55 +276,229 @@ def load_key_papers(conn: sqlite3.Connection, species: str, authors: dict[str, d
             who = f"{a['first_author']} et al."
         else:
             who = ""
-        out[gid].append([who, year or "", clean(title).rstrip("."), clean(journal), clean(doi),
-                         str(pmid or ""), category or "", clean(reason) if method == "luna" else ""])
+        # Show LLM-written reasons for any LLM method (v1 `luna` OR v2 `hy4_plan`/`luna_low`/`luna_medium`)
+        reason_clean = clean(reason) if reason and not str(method or "").startswith("centrality") else ""
+        out[gid].append(
+            [
+                who,
+                year or "",
+                clean(title).rstrip("."),
+                clean(journal),
+                clean(doi),
+                str(pmid or ""),
+                category or "",
+                reason_clean,
+            ]
+        )
     return out
 
 
-def load_orthologs(conn: sqlite3.Connection, all_genes: dict[str, dict[str, dict]]) -> dict[tuple, dict]:
-    out: dict[tuple, dict] = defaultdict(lambda: defaultdict(list))
-    for src_sp, src, tgt_sp, tgt in conn.execute(
-            "select source_species, source_gene_id, target_species, target_gene_id from gene_orthology_edges "
-            "where relationship_type='syntenic_ortholog' and source=? order by 1,2,3,4", (ORTHOLOG_SOURCE,)):
-        if src_sp not in KEY_OF or tgt_sp not in KEY_OF or src_sp == tgt_sp:
-            continue
-        if src not in all_genes[src_sp] or tgt not in all_genes[tgt_sp]:
-            continue
-        t = all_genes[tgt_sp][tgt]
-        entry = [tgt, t["n"], t["p"]]
-        if entry not in out[(src_sp, src)][KEY_OF[tgt_sp]]:
-            out[(src_sp, src)][KEY_OF[tgt_sp]].append(entry)
-    return out
-
-
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--v2-root", type=Path, default=DEFAULT_V2)
     ap.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
-    args = ap.parse_args()
-    root = args.v2_root.resolve()
-    conn = sqlite3.connect(f"file:{root / 'data/processed/geneannot_v2.sqlite'}?mode=ro", uri=True, timeout=60)
-    with (root / "data/processed/paper_authors/key_paper_authors.tsv").open() as fh:
-        authors = {r["paper_id"]: r for r in csv.DictReader(fh, delimiter="\t")}
-    run = conn.execute("select run_id, applied_at from gene_key_paper_runs order by applied_at desc limit 1").fetchone()
+    ap.add_argument("--version", default="", help="Optional release version label stored in metadata.json")
+    ap.add_argument("--species", nargs="+", default=[c.key for c in SPECIES], choices=[c.key for c in SPECIES])
+    ap.add_argument("--build-pagefind", action="store_true", help="Build Pagefind static full-text search index")
+    args = ap.parse_args(argv)
 
-    all_genes = {c.species: load_genes(conn, root, c.species) for c in SPECIES}
-    orthologs = load_orthologs(conn, all_genes)
+    root = args.v2_root.resolve()
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+
+    from geneannot_v2.evidence.packet_builder import preferred_summary_names_for_species
+    from geneannot_v2.export.release import (
+        _load_domains_and_pathways,
+        _load_expression_highlights,
+        _load_orthologs,
+        _load_paper_counts,
+        _load_supplement_evidence,
+    )
+
+    selected = [c for c in SPECIES if c.key in set(args.species)]
+    selected_sp_names = [c.species for c in selected]
+
+    conn = sqlite3.connect(f"file:{root / 'data/processed/geneannot_v2.sqlite'}?mode=ro", uri=True, timeout=60)
+    authors_path = root / "data/processed/paper_authors/key_paper_authors.tsv"
+    authors = {}
+    if authors_path.is_file():
+        with authors_path.open("r", encoding="utf-8") as fh:
+            authors = {r["paper_id"]: r for r in csv.DictReader(fh, delimiter="\t")}
+    run = conn.execute("SELECT run_id, applied_at FROM gene_key_paper_runs ORDER BY applied_at DESC LIMIT 1").fetchone()
+
+    paper_counts = _load_paper_counts(conn, selected_sp_names)
+
+    # 1. Load active syntheses across selected species
+    all_genes: dict[str, dict[str, dict]] = {}
+    valid_genes: set[tuple[str, str]] = set()
+    raw_profiles: dict[tuple[str, str], tuple[str, str]] = {}
+
+    for c in selected:
+        genes: dict[str, dict] = {}
+        for gid, phrase, sentence, abstract, profile, pver, prnd, chrom, start, end, strand in conn.execute(
+            "SELECT s.gene_id, s.function_phrase, s.function_sentence, s.annotation_abstract, "
+            "s.synthesis_profile, s.prompt_version, COALESCE(s.packet_round, 1), g.chromosome, g.start, g.end, g.strand "
+            "FROM gene_syntheses s JOIN genes g ON g.species = s.species AND g.gene_id = s.gene_id "
+            "WHERE s.species = ? AND s.active = 1 AND COALESCE(s.function_phrase, '') <> '' ORDER BY s.gene_id",
+            (c.species,),
+        ):
+            if gid in genes:
+                raise SystemExit(f"more than one active summary for {c.species} {gid}")
+            valid_genes.add((c.species, gid))
+            raw_profiles[(c.species, gid)] = (pver or "", profile or "")
+            n_tot, n_pri = paper_counts.get((c.species, gid), (0, 0))
+            rec: dict = {
+                "n": "",
+                "p": clean(phrase),
+                "s": clean(sentence),
+                "a": (abstract or "").strip(),
+                "e": "inferred",
+            }
+            if int(prnd or 1) == 2:
+                rec["r"] = 2
+            if n_pri:
+                rec["np"] = n_pri
+            if n_tot:
+                rec["nt"] = n_tot
+            if chrom and start is not None and end is not None:
+                rec["l"] = [str(chrom), int(start), int(end), strand or ""]
+            genes[gid] = rec
+        old_rf = conn.row_factory
+        conn.row_factory = sqlite3.Row
+        try:
+            pref = preferred_summary_names_for_species(conn, c.species, genes.keys())
+        finally:
+            conn.row_factory = old_rf
+        for gid, name in pref.items():
+            if gid in genes:
+                genes[gid]["n"] = name
+        all_genes[c.species] = genes
+
+    # 2. Load structured supplement evidence + cross-species orthologs (characterized first!)
+    supp_rows = _load_supplement_evidence(conn, selected_sp_names, valid_genes)
+    supp_by_gene: dict[tuple[str, str], list] = defaultdict(list)
+    supp_total_by_gene: dict[tuple[str, str], int] = defaultdict(int)
+    for sr in supp_rows:
+        sk = (sr["species"], sr["gene_id"])
+        supp_total_by_gene[sk] += 1
+        if len(supp_by_gene[sk]) < 5:
+            supp_by_gene[sk].append([sr["evidence_type"], sr["fact_text"], sr["pmid"], sr["pmc_id"], sr["pub_year"]])
+
+    ortho_rows = _load_orthologs(conn, selected_sp_names, valid_genes)
+    lit_genes = {k for k, (n_tot, n_pri) in paper_counts.items() if n_pri > 0 or n_tot > 0}
+    has_ortho_lit: set[tuple[str, str]] = set()
+    tier_code = {"syntenic": "s", "rbh": "r", "orthodb": "o"}
+    tier_rank = {"syntenic": 1, "rbh": 2, "orthodb": 3}
+
+    # Sort orthologs per source gene so experimentally characterized orthologs appear FIRST
+    ortho_rows_ranked = sorted(
+        ortho_rows,
+        key=lambda o: (
+            o["source_species"],
+            o["source_gene_id"],
+            0
+            if paper_counts.get((o["target_species"], o["target_gene_id"]), (0, 0))[1] > 0
+            else (1 if supp_total_by_gene.get((o["target_species"], o["target_gene_id"]), 0) > 0 else 2),
+            -paper_counts.get((o["target_species"], o["target_gene_id"]), (0, 0))[1],
+            tier_rank[o["ortholog_tier"]],
+            o["target_species"],
+            o["target_gene_id"],
+        ),
+    )
+    orthologs_by_gene: dict[tuple[str, str], dict[str, list]] = defaultdict(lambda: defaultdict(list))
+    for o in ortho_rows_ranked:
+        src = (o["source_species"], o["source_gene_id"])
+        tgt = (o["target_species"], o["target_gene_id"])
+        if tgt in lit_genes:
+            has_ortho_lit.add(src)
+        t_rec = all_genes[tgt[0]][tgt[1]]
+        t_key = KEY_OF[tgt[0]]
+        bucket = orthologs_by_gene[src][t_key]
+        if len(bucket) < 5:
+            t_pri = paper_counts.get(tgt, (0, 0))[1]
+            t_supp = supp_total_by_gene.get(tgt, 0)
+            entry = [tgt[1], t_rec["n"], t_rec["p"], tier_code[o["ortholog_tier"]]]
+            if t_pri or t_supp:
+                entry.extend([t_pri, t_supp])
+            bucket.append(entry)
+
+    # Finalize evidence codes now that ortholog literature and supplement counts are known
+    for sp, genes in all_genes.items():
+        for gid, g in genes.items():
+            pver, prof = raw_profiles[(sp, gid)]
+            n_tot, n_pri = paper_counts.get((sp, gid), (0, 0))
+            n_supp = supp_total_by_gene.get((sp, gid), 0)
+            if n_supp:
+                g["ns"] = n_supp
+            g["e"] = _classify_web_evidence(
+                prompt_version=pver,
+                profile=prof,
+                n_pri=n_pri,
+                n_tot=n_tot,
+                has_ortho_lit=(sp, gid) in has_ortho_lit,
+                n_supp=n_supp,
+            )
+
+    # 3. Load compact expression highlights, localizations & domain/pathway chips
+    expr_by_gene: dict[tuple[str, str], dict] = {}
+    for row in _load_expression_highlights(conn, selected_sp_names, valid_genes):
+        tissues = json.loads(row["top_tissues_json"])
+        cells = json.loads(row["enriched_cell_types_json"])
+        locs = json.loads(row.get("localizations_json") or "[]")
+        compact_expr: dict = {}
+        if tissues:
+            compact_expr["t"] = [[t["tissue"], t["tpm"]] for t in tissues[:5]]
+        if row["diurnal_peak"]:
+            compact_expr["d"] = row["diurnal_peak"]
+        if cells:
+            compact_expr["c"] = cells[:3]
+        if locs:
+            compact_expr["loc"] = locs[:3]
+        if compact_expr:
+            expr_by_gene[(row["species"], row["gene_id"])] = compact_expr
+
+    dom_rows, pw_rows = _load_domains_and_pathways(conn, selected_sp_names, valid_genes)
+    dom_by_gene: dict[tuple[str, str], list] = defaultdict(list)
+    for r in dom_rows:
+        lst = dom_by_gene[(r["species"], r["gene_id"])]
+        if len(lst) < 6:
+            lst.append([r["interpro_id"], r["name"]])
+    pw_by_gene: dict[tuple[str, str], list] = defaultdict(list)
+    for r in pw_rows:
+        lst = pw_by_gene[(r["species"], r["gene_id"])]
+        if len(lst) < 5:
+            lst.append([r["pathway_id"], r["pathway_label"], r["source"]])
 
     out = args.output_dir
     out.mkdir(parents=True, exist_ok=True)
-    for c in SPECIES:  # replace generated data only; keep .git, README.md and .nojekyll
+    for c in selected:
         if (out / c.key).exists():
             shutil.rmtree(out / c.key)
+
     meta_species = []
-    for c in SPECIES:
+    pf_tmp = None
+    pf_fh = None
+    if args.build_pagefind:
+        pf_tmp = Path(tempfile.mkdtemp(prefix="pagefind_records_"))
+        pf_fh = (pf_tmp / "records.jsonl").open("w", encoding="utf-8")
+
+    for c in selected:
         genes = all_genes[c.species]
         papers = load_key_papers(conn, c.species, authors)
         for gid, g in genes.items():
             if papers.get(gid):
                 g["k"] = papers[gid]
-            if (c.species, gid) in orthologs:
-                g["o"] = dict(orthologs[(c.species, gid)])
+            if (c.species, gid) in supp_by_gene:
+                g["u"] = supp_by_gene[(c.species, gid)]
+            if (c.species, gid) in orthologs_by_gene:
+                g["o"] = dict(orthologs_by_gene[(c.species, gid)])
+            if (c.species, gid) in expr_by_gene:
+                g["x"] = expr_by_gene[(c.species, gid)]
+            if (c.species, gid) in dom_by_gene:
+                g["d"] = dom_by_gene[(c.species, gid)]
+            if (c.species, gid) in pw_by_gene:
+                g["w"] = pw_by_gene[(c.species, gid)]
+
         shards: dict[int, dict] = defaultdict(dict)
         for gid, g in genes.items():
             shards[fnv1a(gid.lower()) % GENE_SHARDS][gid] = {k: v for k, v in g.items() if v}
@@ -303,39 +517,133 @@ def main() -> int:
                 buckets[fnv1a(ck) % LOOKUP_BUCKETS]["c"][ck] = sorted([gid, *v] for gid, v in gmap.items())
         lookup_bytes = sum(write_gz(out / c.key / "lookup" / f"{i:02d}.json.gz", b) for i, b in buckets.items())
 
+        # Autocomplete index: named/literature genes for fast typeahead
+        ac_rows = []
+        for gid, g in genes.items():
+            nm = g["n"]
+            if nm and nm != gid:
+                ac_rows.append([nm, gid, g["p"][:100], g["e"]])
+        ac_rows.sort(key=lambda r: (r[0].lower(), r[1]))
+        ac_bytes = write_gz(out / c.key / "autocomplete.json.gz", ac_rows)
+
         by_chrom: dict[str, list] = defaultdict(list)
         for gid, g in genes.items():
             if g.get("l") and chromosome_number(c.species, g["l"][0]) is not None:
                 chrom, start, end, _ = g["l"]
-                by_chrom[chrom].append([gid, start, end, g["n"], g["p"]])
+                by_chrom[chrom].append([gid, start, end, g["n"], g["p"], g["e"]])
         chromosomes = []
         region_bytes = 0
         for chrom in sorted(by_chrom, key=lambda x: chromosome_number(c.species, x) or 0):
             rows = sorted(by_chrom[chrom], key=lambda r: (r[1], r[2], r[0]))
             region_bytes += write_gz(out / c.key / "region" / f"{chrom}.json.gz", rows)
-            chromosomes.append({"name": chrom, "label": f"Chr{chromosome_number(c.species, chrom):02d}",
-                                "genes": len(rows), "max_end": max(r[2] for r in rows)})
-        ambiguous = sum(1 for g in names.values() if len(g) > 1)
-        meta = {"key": c.key, "label": c.label, "species": c.species, "gene_count": len(genes),
-                "lookup_count": len(names), "ambiguous_names": ambiguous,
-                "genes_with_key_papers": sum(1 for g in genes.values() if g.get("k")),
-                "genes_with_orthologs": sum(1 for g in genes.values() if g.get("o")),
-                "gene_shards": len(shards), "lookup_buckets": len(buckets), "assembly": c.assembly,
-                "chromosomes": chromosomes, "genes_without_chromosome_position":
-                    sum(1 for g in genes.values() if not (g.get("l") and chromosome_number(c.species, g["l"][0]) is not None)),
-                "gene_bytes": gene_bytes, "lookup_bytes": lookup_bytes, "region_bytes": region_bytes}
+            chromosomes.append(
+                {
+                    "name": chrom,
+                    "label": f"Chr{chromosome_number(c.species, chrom):02d}",
+                    "genes": len(rows),
+                    "max_end": max(r[2] for r in rows),
+                }
+            )
+
+        if pf_fh is not None:
+            for gid, g in genes.items():
+                if g["e"] in ("none", "te", "npc"):
+                    continue  # skip boilerplate templates from keyword search index
+                dom_txt = " ".join(d[1] for d in g.get("d", []))
+                pw_txt = " ".join(w[1] for w in g.get("w", []))
+                supp_txt = " ".join(u[1] for u in g.get("u", [])[:3])
+                # Index phrase + sentence + domains + pathways + top supplement facts
+                pf_fh.write(
+                    json.dumps(
+                        {
+                            "url": f"?species={c.key}&q={gid}",
+                            "content": f"{g['n']} {gid}. {g['p']}. {g['s']} {dom_txt} {pw_txt} {supp_txt}".strip(),
+                            "meta": {
+                                "gene_id": gid,
+                                "species": c.key,
+                                "species_label": c.label,
+                                "name": g["n"] or gid,
+                                "phrase": g["p"],
+                                "evidence": g["e"],
+                            },
+                            "filters": {
+                                "species": [c.key],
+                                "evidence": [g["e"]],
+                            },
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+
+        ambiguous = sum(1 for gmap in names.values() if len(gmap) > 1)
+        meta = {
+            "key": c.key,
+            "label": c.label,
+            "species": c.species,
+            "gene_count": len(genes),
+            "lookup_count": len(names),
+            "ambiguous_names": ambiguous,
+            "autocomplete_count": len(ac_rows),
+            "genes_with_key_papers": sum(1 for g in genes.values() if g.get("k")),
+            "genes_with_supplements": sum(1 for g in genes.values() if g.get("u")),
+            "genes_with_orthologs": sum(1 for g in genes.values() if g.get("o")),
+            "genes_with_expression": sum(1 for g in genes.values() if g.get("x")),
+            "genes_with_domains": sum(1 for g in genes.values() if g.get("d")),
+            "gene_shards": len(shards),
+            "lookup_buckets": len(buckets),
+            "assembly": c.assembly,
+            "chromosomes": chromosomes,
+            "genes_without_chromosome_position": sum(
+                1 for g in genes.values() if not (g.get("l") and chromosome_number(c.species, g["l"][0]) is not None)
+            ),
+            "gene_bytes": gene_bytes,
+            "lookup_bytes": lookup_bytes,
+            "region_bytes": region_bytes,
+            "autocomplete_bytes": ac_bytes,
+        }
         meta_species.append(meta)
-        print(f"{c.label}: {meta['gene_count']} genes, {meta['lookup_count']} names ({ambiguous} ambiguous), "
-              f"{meta['genes_with_key_papers']} with key papers, {meta['genes_with_orthologs']} with orthologs; "
-              f"{len(chromosomes)} chromosomes ({meta['genes_without_chromosome_position']} genes unplaced); "
-              f"{(gene_bytes + lookup_bytes + region_bytes) / 1e6:.1f} MB gz")
-    metadata = {"format_version": FORMAT_VERSION, "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                "source": "GeneAnnotation v2", "key_paper_run": run[0] if run else None,
-                "ortholog_source": ORTHOLOG_SOURCE, "lookup_buckets": LOOKUP_BUCKETS, "gene_shards": GENE_SHARDS,
-                "species": meta_species}
-    (out / "metadata.json").write_text(json.dumps(metadata, indent=1) + "\n")
-    total = sum(m["gene_bytes"] + m["lookup_bytes"] + m["region_bytes"] for m in meta_species)
-    print(f"total {total / 1e6:.1f} MB in {out}")
+        print(
+            f"{c.label}: {meta['gene_count']:,} genes, {meta['lookup_count']:,} names, "
+            f"{meta['genes_with_key_papers']:,} key papers, {meta['genes_with_orthologs']:,} orthologs, "
+            f"{meta['genes_with_expression']:,} expr, {meta['genes_with_domains']:,} domains; "
+            f"{(gene_bytes + lookup_bytes + region_bytes + ac_bytes) / 1e6:.1f} MB gz",
+            flush=True,
+        )
+
+    pagefind_bytes = 0
+    has_pagefind = False
+    if pf_fh is not None and pf_tmp is not None:
+        pf_fh.close()
+        pf_out = out / "pagefind"
+        if pf_out.exists():
+            shutil.rmtree(pf_out)
+        print("Building Pagefind full-text search index...", flush=True)
+        subprocess.run(
+            ["node", str(PAGEFIND_BUILDER), str(pf_tmp / "records.jsonl"), str(pf_out)],
+            check=True,
+        )
+        shutil.rmtree(pf_tmp)
+        pagefind_bytes = sum(p.stat().st_size for p in pf_out.rglob("*") if p.is_file())
+        has_pagefind = True
+        print(f"Pagefind index built: {pagefind_bytes / 1e6:.1f} MB in {pf_out}", flush=True)
+
+    metadata = {
+        "format_version": FORMAT_VERSION,
+        "release_version": args.version or datetime.now(timezone.utc).strftime("%Y%m%d"),
+        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "source": "GeneAnnotation v2",
+        "key_paper_run": run[0] if run else None,
+        "lookup_buckets": LOOKUP_BUCKETS,
+        "gene_shards": GENE_SHARDS,
+        "has_pagefind": has_pagefind,
+        "pagefind_bytes": pagefind_bytes,
+        "species": meta_species,
+    }
+    (out / "metadata.json").write_text(json.dumps(metadata, indent=1) + "\n", encoding="utf-8")
+    total = sum(m["gene_bytes"] + m["lookup_bytes"] + m["region_bytes"] + m["autocomplete_bytes"] for m in meta_species) + pagefind_bytes
+    print(f"Total static site data: {total / 1e6:.1f} MB in {out}")
+    conn.close()
     return 0
 
 
