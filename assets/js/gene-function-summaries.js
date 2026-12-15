@@ -82,6 +82,7 @@
     geneTitle: $("maize-synth-gene-title"),
     badges: $("maize-synth-badges"),
     geneMeta: $("maize-synth-gene-meta"),
+    modelNotes: $("maize-synth-model-notes"),
     phrase: $("maize-synth-phrase"),
     sentence: $("maize-synth-sentence"),
     abstract: $("maize-synth-abstract"),
@@ -374,6 +375,44 @@
       `Gene: ${geneId} (${rec.n || geneId})\nSpecies: ${spInfo.label}\nRelease: ${(metadata && metadata.release_version) || ""}\nURL: ${href}\n\nWhat looks incorrect, or which paper/phenotype should be added?\n`
     );
     flagEl.href = `${issueRepo}/issues/new?title=${issueTitle}&body=${issueBody}`;
+
+    // Reference gene model notes (split models, reference-accession LoF alleles)
+    if (fields.modelNotes) {
+      fields.modelNotes.innerHTML = "";
+      if (rec.m && rec.m.length) {
+        const refAcc = rec.m[0][1] || "";
+        const title = refAcc ? `Reference gene model note (${refAcc})` : "Reference gene model note";
+        fields.modelNotes.append(el("div", { class: "maize-synth-model-notes__title", text: title }));
+        const ul = el("ul", { class: "maize-synth-model-notes__list" });
+        const noteLabels = {
+          split_gene_model: "Split gene model",
+          reference_lof_allele: "Reference LoF allele",
+          annotation_artifact: "Model annotation note",
+        };
+        rec.m.forEach(([ntype, , partnerId, summaryText]) => {
+          const children = [
+            el("span", { class: "maize-synth-mini-pill pill-model-note", text: noteLabels[ntype] || ntype.replace(/_/g, " ") }),
+            document.createTextNode(" "),
+          ];
+          if (partnerId && summaryText && summaryText.includes(partnerId)) {
+            const chunks = summaryText.split(partnerId);
+            chunks.forEach((chunk, idx) => {
+              if (chunk) children.push(document.createTextNode(chunk));
+              if (idx < chunks.length - 1) {
+                children.push(makeGeneLink(species, partnerId, partnerId));
+              }
+            });
+          } else {
+            children.push(document.createTextNode(summaryText || ""));
+          }
+          ul.append(el("li", {}, children));
+        });
+        fields.modelNotes.append(ul);
+        fields.modelNotes.hidden = false;
+      } else {
+        fields.modelNotes.hidden = true;
+      }
+    }
 
     fields.phrase.textContent = rec.p || "No statement available.";
     fields.sentence.textContent = rec.s || "No statement available.";

@@ -925,6 +925,45 @@ nav:not(.research-nav) {
   &.chip-pathway { background: #ecfdf5; color: #065f46; }
 }
 
+.maize-synth-model-notes {
+  background: #fffbeb;
+  border: 1px solid #fcd34d;
+  border-left: 4px solid #d97706;
+  border-radius: 6px;
+  padding: 10px 14px;
+  margin: 12px 0 14px;
+}
+
+.maize-synth-model-notes__title {
+  font-size: 0.86rem;
+  font-weight: 700;
+  color: #92400e;
+  margin-bottom: 4px;
+}
+
+.maize-synth-model-notes__list {
+  margin: 4px 0 0;
+  padding-left: 1.15em;
+
+  li {
+    margin-bottom: 4px;
+    font-size: 0.9rem;
+    line-height: 1.45;
+    color: #78350f;
+  }
+
+  li:last-child {
+    margin-bottom: 0;
+  }
+}
+
+.maize-synth-mini-pill.pill-model-note {
+  background: #fef3c7;
+  color: #92400e;
+  border: 1px solid #f59e0b;
+  font-weight: 600;
+}
+
 .maize-synth-supp-box {
   background: #fffaf5;
   border: 1px solid #fed7aa;

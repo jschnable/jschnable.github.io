@@ -207,6 +207,8 @@ Search by gene ID or symbol, keyword/trait, batch gene list (or GWAS BED file), 
       </div>
     </div>
 
+    <div id="maize-synth-model-notes" class="maize-synth-model-notes" hidden></div>
+
     <h3>Function phrase</h3>
     <p id="maize-synth-phrase" class="maize-synth-phrase-lead"></p>
 

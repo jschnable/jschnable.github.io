@@ -310,6 +310,7 @@ def main(argv: list[str] | None = None) -> int:
     from geneannot_v2.export.release import (
         _load_domains_and_pathways,
         _load_expression_highlights,
+        _load_model_notes,
         _load_orthologs,
         _load_paper_counts,
         _load_supplement_evidence,
@@ -458,6 +459,12 @@ def main(argv: list[str] | None = None) -> int:
             expr_by_gene[(row["species"], row["gene_id"])] = compact_expr
 
     dom_rows, pw_rows = _load_domains_and_pathways(conn, selected_sp_names, valid_genes)
+    model_note_rows = _load_model_notes(conn, selected_sp_names, valid_genes)
+    model_notes_by_gene: dict[tuple[str, str], list] = defaultdict(list)
+    for nr in model_note_rows:
+        model_notes_by_gene[(nr["species"], nr["gene_id"])].append(
+            [nr["note_type"], nr["reference_accession"], nr["partner_gene_id"], nr["summary_text"]]
+        )
     dom_by_gene: dict[tuple[str, str], list] = defaultdict(list)
     for r in dom_rows:
         lst = dom_by_gene[(r["species"], r["gene_id"])]
@@ -498,6 +505,8 @@ def main(argv: list[str] | None = None) -> int:
                 g["d"] = dom_by_gene[(c.species, gid)]
             if (c.species, gid) in pw_by_gene:
                 g["w"] = pw_by_gene[(c.species, gid)]
+            if (c.species, gid) in model_notes_by_gene:
+                g["m"] = model_notes_by_gene[(c.species, gid)]
 
         shards: dict[int, dict] = defaultdict(dict)
         for gid, g in genes.items():
@@ -590,6 +599,7 @@ def main(argv: list[str] | None = None) -> int:
             "genes_with_orthologs": sum(1 for g in genes.values() if g.get("o")),
             "genes_with_expression": sum(1 for g in genes.values() if g.get("x")),
             "genes_with_domains": sum(1 for g in genes.values() if g.get("d")),
+            "genes_with_model_notes": sum(1 for g in genes.values() if g.get("m")),
             "gene_shards": len(shards),
             "lookup_buckets": len(buckets),
             "assembly": c.assembly,
