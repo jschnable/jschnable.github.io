@@ -107,8 +107,6 @@
   const resultEl = $("maize-synth-result");
   const choicesEl = $("maize-synth-choices");
   const choiceListEl = $("maize-synth-choice-list");
-  const shareEl = $("maize-synth-share");
-  const flagEl = $("maize-synth-flag");
   const versionEl = $("maize-synth-version");
 
   const fields = {
@@ -116,7 +114,6 @@
     geneMeta: $("maize-synth-gene-meta"),
     modelNotes: $("maize-synth-model-notes"),
     phrase: $("maize-synth-phrase"),
-    sentence: $("maize-synth-sentence"),
     abstract: $("maize-synth-abstract"),
     orthologsSection: $("maize-synth-orthologs-section"),
     orthologs: $("maize-synth-orthologs"),
@@ -237,8 +234,10 @@
   }
 
   function setStatus(node, msg, kind) {
-    node.textContent = msg;
+    const text = String(msg || "");
+    node.textContent = text;
     node.dataset.kind = kind || "info";
+    node.hidden = !text;
   }
 
   function setSafeExcerpt(node, excerptHtml) {
@@ -515,7 +514,15 @@
     const name = rec.n && rec.n !== geneId ? `${rec.n} (${geneId})` : geneId;
     fields.geneTitle.textContent = name;
 
-    // Quiet single-line metadata under gene title (no bright badges)
+    const href = geneHref(species, geneId, false);
+    const shareHref = geneHref(species, geneId, true);
+    const issueTitle = encodeURIComponent(`[Annotation feedback] ${spInfo.label} ${geneId}${rec.n && rec.n !== geneId ? ` (${rec.n})` : ""}`);
+    const issueBody = encodeURIComponent(
+      `Gene: ${geneId} (${rec.n || geneId})\nSpecies: ${spInfo.label}\nRelease: ${(metadata && metadata.release_version) || ""}\nURL: ${shareHref}\n\nWhat looks incorrect, or which paper/phenotype should be added?\n`
+    );
+    const flagHref = `${issueRepo}/issues/new?title=${issueTitle}&body=${issueBody}`;
+
+    // Quiet single-line metadata under gene title (no bright badges or boxed buttons)
     fields.geneMeta.innerHTML = "";
     const metaNodes = [document.createTextNode(spInfo.label)];
     if (rec.l) {
@@ -533,24 +540,29 @@
     if (spInfo.url) {
       metaNodes.push(el("a", { href: spInfo.url(geneId), target: "_blank", rel: "noopener", text: `View on ${spInfo.database}` }));
     }
+    const copyLinkEl = el("a", { href: shareHref, text: "Copy link" });
+    copyLinkEl.addEventListener("click", async (ev) => {
+      ev.preventDefault();
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(shareHref);
+          copyLinkEl.textContent = "Copied!";
+          setTimeout(() => { copyLinkEl.textContent = "Copy link"; }, 1200);
+        } else {
+          window.prompt("Copy link:", shareHref);
+        }
+      } catch (_e) {
+        window.prompt("Copy link:", shareHref);
+      }
+    });
+    metaNodes.push(copyLinkEl);
     metaNodes.forEach((node, idx) => {
       if (idx > 0) fields.geneMeta.append(document.createTextNode(" · "));
       fields.geneMeta.append(node);
     });
 
-    // Share & Flag issue links (default Copy link pins the resolved release for reproducibility)
-    const href = geneHref(species, geneId, false);
-    const shareHref = geneHref(species, geneId, true);
-    shareEl.href = shareHref;
-    const issueTitle = encodeURIComponent(`[Annotation feedback] ${spInfo.label} ${geneId}${rec.n && rec.n !== geneId ? ` (${rec.n})` : ""}`);
-    const issueBody = encodeURIComponent(
-      `Gene: ${geneId} (${rec.n || geneId})\nSpecies: ${spInfo.label}\nRelease: ${(metadata && metadata.release_version) || ""}\nURL: ${shareHref}\n\nWhat looks incorrect, or which paper/phenotype should be added?\n`
-    );
-    flagEl.href = `${issueRepo}/issues/new?title=${issueTitle}&body=${issueBody}`;
-
     fields.phrase.textContent = rec.p || "No statement available.";
-    fields.sentence.textContent = rec.s || "No statement available.";
-    fields.abstract.textContent = rec.a || "No statement available.";
+    fields.abstract.textContent = rec.a || rec.s || "No statement available.";
 
     // Quiet reference gene model note under the summary
     if (fields.modelNotes) {
@@ -642,19 +654,23 @@
       fields.papersSection.hidden = true;
     }
 
-    // Subtle provenance footer
+    // Subtle provenance footer with quiet Flag issue link
     if (fields.prov) {
       const relVer = (metadata && metadata.release_version) || "";
       const modeTxt = templateTiers.has(rec.e)
         ? "deterministic standard template"
         : (rec.r === 2 ? "ortholog-informed summary (Round 2)" : "focal-gene summary (Round 1)");
-      fields.prov.textContent = `PlantPheno${relVer ? " " + relVer : ""} · ${modeTxt}`;
+      fields.prov.innerHTML = "";
+      fields.prov.append(
+        document.createTextNode(`PlantPheno${relVer ? " " + relVer : ""} · ${modeTxt} · `),
+        el("a", { href: flagHref, target: "_blank", rel: "noopener", text: "Flag issue" })
+      );
       fields.prov.hidden = false;
     }
 
     geneView = "result";
     renderPanels();
-    setStatus(statusEl, `Showing ${spInfo.label} ${geneId}.`, "ready");
+    setStatus(statusEl, "", "ready");
     document.title = `${name} · ${pageTitle}`;
     if (pushUrl) window.history.pushState({}, "", href);
   }
@@ -1153,21 +1169,6 @@
     });
   });
 
-  shareEl.addEventListener("click", async (ev) => {
-    ev.preventDefault();
-    try {
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        await navigator.clipboard.writeText(shareEl.href);
-        shareEl.textContent = "Copied!";
-        setTimeout(() => { shareEl.textContent = "Copy link"; }, 1200);
-      } else {
-        window.prompt("Copy link:", shareEl.href);
-      }
-    } catch (_e) {
-      window.prompt("Copy link:", shareEl.href);
-    }
-  });
-
   form.addEventListener("submit", (ev) => {
     ev.preventDefault();
     runGeneSearch(queryInput.value, speciesSelect.value, true);
@@ -1192,7 +1193,7 @@
   (async function init() {
     try {
       await loadMetadata();
-      setStatus(statusEl, `Ready across ${availableSpecies.length} species.`, "ready");
+      setStatus(statusEl, "", "ready");
       const params = new URLSearchParams(window.location.search);
       const q = params.get("q");
       const sp = params.get("species") || "all";

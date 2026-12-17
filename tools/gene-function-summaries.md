@@ -4,15 +4,10 @@ title: "PlantPheno — Gene Function Summaries"
 permalink: /tools/gene-function-summaries/
 ---
 
-<p>Literature-first, mutant-phenotype-prioritized functional annotations across <strong>maize, rice, sorghum, Setaria, Arabidopsis, and Chlamydomonas</strong>.
-Search by gene ID or symbol, keyword/trait, batch gene list (or GWAS BED file), or genomic interval.</p>
+<p>Literature-first gene function and phenotype summaries across <strong>maize, rice, sorghum, Setaria, Arabidopsis, and Chlamydomonas</strong>.</p>
 <noscript><p>Interactive lookup requires JavaScript. Download the unified <a href="https://data.schnablelab.org/v4.0/plant_gene_functions.sqlite.gz">SQLite database</a> or <a href="https://data.schnablelab.org/v4.0/parquet/genes.parquet">Parquet dataset</a> directly for offline access.</p></noscript>
 
 <div class="maize-synth-tool" data-baseurl="{{ site.baseurl }}" data-dataurl="https://data.schnablelab.org" data-issue-repo="https://github.com/jschnable/gene-function-data">
-  <p class="maize-synth-subtitle">
-    Prioritizing published experimental findings, mutant phenotypes, and cross-species orthologs.
-  </p>
-
   <section class="maize-synth-search">
     <div class="maize-synth-tabs" role="tablist" aria-label="Search type">
       <button type="button" id="maize-synth-tab-gene" class="maize-synth-tab" role="tab" aria-selected="true" aria-controls="maize-synth-panel-gene">Gene lookup</button>
@@ -44,7 +39,7 @@ Search by gene ID or symbol, keyword/trait, batch gene list (or GWAS BED file), 
           <button type="submit">Search</button>
         </div>
       </form>
-      <div id="maize-synth-status" class="maize-synth-status" role="status" aria-live="polite">Loading metadata...</div>
+      <div id="maize-synth-status" class="maize-synth-status" role="status" aria-live="polite" hidden></div>
     </div>
 
     <!-- Tab 2: Trait / Keyword Full-Text Search (Pagefind) -->
@@ -201,19 +196,11 @@ Search by gene ID or symbol, keyword/trait, batch gene list (or GWAS BED file), 
         <h2 id="maize-synth-gene-title"></h2>
         <p id="maize-synth-gene-meta" class="maize-synth-gene-meta"></p>
       </div>
-      <div class="maize-synth-actions">
-        <a id="maize-synth-share" class="maize-synth-share" href="#">Copy link</a>
-        <a id="maize-synth-flag" class="maize-synth-share" href="#" target="_blank" rel="noopener">Flag issue</a>
-      </div>
     </div>
 
-    <h3>Function phrase</h3>
     <p id="maize-synth-phrase" class="maize-synth-phrase-lead"></p>
 
-    <h3>Function sentence</h3>
-    <p id="maize-synth-sentence"></p>
-
-    <h3>Annotation abstract</h3>
+    <h3>Summary</h3>
     <p id="maize-synth-abstract"></p>
 
     <p id="maize-synth-model-notes" class="maize-synth-model-note" hidden></p>
