@@ -1,16 +1,16 @@
 ---
 layout: page
-title: "Gene Function Summaries"
+title: "PlantPheno — Gene Function Summaries"
 permalink: /tools/gene-function-summaries/
 ---
 
 <p>Literature-first, mutant-phenotype-prioritized functional annotations across <strong>maize, rice, sorghum, Setaria, Arabidopsis, and Chlamydomonas</strong>.
 Search by gene ID or symbol, keyword/trait, batch gene list (or GWAS BED file), or genomic interval.</p>
-<noscript><p>Interactive lookup requires JavaScript. Download the unified SQLite or Parquet dataset directly for offline access.</p></noscript>
+<noscript><p>Interactive lookup requires JavaScript. Download the unified <a href="https://data.schnablelab.org/v4.0/plant_gene_functions.sqlite.gz">SQLite database</a> or <a href="https://data.schnablelab.org/v4.0/parquet/genes.parquet">Parquet dataset</a> directly for offline access.</p></noscript>
 
-<div class="maize-synth-tool" data-baseurl="{{ site.baseurl }}" data-dataurl="https://data.schnablelab.org/latest" data-issue-repo="https://github.com/jschnable/gene-function-data">
+<div class="maize-synth-tool" data-baseurl="{{ site.baseurl }}" data-dataurl="https://data.schnablelab.org" data-issue-repo="https://github.com/jschnable/gene-function-data">
   <p class="maize-synth-subtitle">
-    Prioritizing published experimental findings, mutant phenotypes, and cross-species orthologs alongside expression and domain context.
+    Prioritizing published experimental findings, mutant phenotypes, and cross-species orthologs alongside developmental expression highlights.
   </p>
 
   <section class="maize-synth-search">
@@ -69,12 +69,13 @@ Search by gene ID or symbol, keyword/trait, batch gene list (or GWAS BED file), 
               <option value="all" selected>All characterized &amp; inferred</option>
               <option value="lit">Direct literature only</option>
               <option value="supp">Supplement experimental</option>
+              <option value="bg_lit">Background literature</option>
               <option value="ortho">Ortholog inferred</option>
               <option value="inferred">Domain / expression inferred</option>
             </select>
           </div>
         </div>
-        <label for="maize-synth-kw-query">Trait, phenotype, pathway, or protein keyword</label>
+        <label for="maize-synth-kw-query">Trait, phenotype, or gene function keyword (searches names, phrases, and sentences)</label>
         <div class="maize-synth-input-row">
           <input id="maize-synth-kw-query" type="search" autocomplete="off" placeholder="e.g. stomatal conductance, male sterility, suberin, flowering time">
           <button type="submit">Search traits</button>
@@ -111,7 +112,7 @@ Search by gene ID or symbol, keyword/trait, batch gene list (or GWAS BED file), 
             Upload .txt / .tsv / .bed
             <input id="maize-synth-batch-file" type="file" accept=".txt,.tsv,.csv,.bed">
           </label>
-          <label class="maize-synth-checkbox"><input id="maize-synth-batch-hide-tpl" type="checkbox"> Hide no-evidence &amp; TE templates</label>
+          <label class="maize-synth-checkbox"><input id="maize-synth-batch-hide-tpl" type="checkbox"> Hide no-evidence, TE &amp; non-protein-coding templates</label>
           <button type="submit" class="maize-synth-btn-primary">Annotate genes</button>
         </div>
       </form>
@@ -148,7 +149,7 @@ Search by gene ID or symbol, keyword/trait, batch gene list (or GWAS BED file), 
       </form>
       <div class="maize-synth-region-extras">
         <input id="maize-synth-region-trait" type="text" placeholder="Filter/highlight keyword in interval (optional)">
-        <label class="maize-synth-checkbox"><input id="maize-synth-region-hide-tpl" type="checkbox"> Hide TEs &amp; no-evidence genes</label>
+        <label class="maize-synth-checkbox"><input id="maize-synth-region-hide-tpl" type="checkbox"> Hide no-evidence, TE &amp; non-protein-coding templates</label>
       </div>
       <p id="maize-synth-region-assembly" class="maize-synth-region-assembly"></p>
       <div id="maize-synth-region-status" class="maize-synth-status" role="status" aria-live="polite"></div>
@@ -218,20 +219,10 @@ Search by gene ID or symbol, keyword/trait, batch gene list (or GWAS BED file), 
     <h3>Annotation abstract</h3>
     <p id="maize-synth-abstract"></p>
 
-    <div id="maize-synth-supp-section" class="maize-synth-supp-box" hidden>
-      <h3>High-throughput &amp; supplement evidence</h3>
-      <ul id="maize-synth-supp" class="maize-synth-supp-list"></ul>
-    </div>
-
     <div id="maize-synth-expr-section" hidden>
-      <h3>Expression &amp; localization highlights</h3>
+      <h3>Expression highlights</h3>
       <div id="maize-synth-expr-bars" class="maize-synth-expr-bars"></div>
       <div id="maize-synth-expr-tags" class="maize-synth-chips"></div>
-    </div>
-
-    <div id="maize-synth-domains-section" hidden>
-      <h3>Protein domains &amp; pathways</h3>
-      <div id="maize-synth-domains" class="maize-synth-chips"></div>
     </div>
 
     <div id="maize-synth-orthologs-section" hidden>
@@ -249,14 +240,26 @@ Search by gene ID or symbol, keyword/trait, batch gene list (or GWAS BED file), 
 
   <!-- Downloads & AI Agent Access -->
   <details class="maize-synth-downloads">
-    <summary>Downloads, Parquet / SQLite access &amp; AI agent tools</summary>
+    <summary>Downloads, Parquet / SQLite access, schema &amp; AI agent tools (CC0 1.0)</summary>
     <div class="maize-synth-downloads-body">
-      <p>Use the unified 6-species release offline or programmatically (DuckDB, Polars, R <code>arrow</code>, SQLite, or MCP):</p>
+      <p>Use the unified 6-species <strong>PlantPheno</strong> release offline or programmatically (DuckDB, Polars, R <code>arrow</code>, SQLite, or MCP). Dedicated to the public domain under <strong>CC0 1.0</strong>:</p>
       <ul>
-        <li><a id="maize-synth-dl-sqlite" href="#">Unified SQLite (all 6 species + FTS5 + supplements + orthologs)</a> &middot; <a id="maize-synth-dl-parquet" href="#">Parquet tables (<code>genes.parquet</code>)</a></li>
-        <li id="maize-synth-dl-flat-row" hidden>Per-species flat TSVs: <span id="maize-synth-dl-flat"></span></li>
-        <li><a id="maize-synth-dl-llms" href="#">Agent guide (<code>llms.txt</code>)</a> &middot; <a id="maize-synth-dl-manifest" href="#">Release manifest (<code>manifest.json</code>)</a></li>
-        <li>CLI &amp; MCP server: <code>pip install plantpheno</code> &rarr; <code>plantpheno annotate degs.tsv --species maize</code> or <code>plantpheno mcp</code></li>
+        <li><a id="maize-synth-dl-sqlite" href="https://data.schnablelab.org/v4.0/plant_gene_functions.sqlite.gz">Unified SQLite (all 6 species + FTS5 + orthologs + expression)</a></li>
+        <li>Parquet tables (DuckDB/Polars/R): <span id="maize-synth-dl-parquets"><a id="maize-synth-dl-parquet" href="https://data.schnablelab.org/v4.0/parquet/genes.parquet"><code>genes</code></a></span></li>
+        <li id="maize-synth-dl-flat-row" hidden>Per-species flat TSVs: <span id="maize-synth-dl-flat"></span> <em>(in Excel, import via Data &rarr; From Text/CSV with Text column types)</em></li>
+        <li>Documentation &amp; provenance: <a id="maize-synth-dl-schema" href="https://data.schnablelab.org/v4.0/SCHEMA.md">Schema (<code>SCHEMA.md</code>)</a> &middot; <a id="maize-synth-dl-llms" href="https://data.schnablelab.org/v4.0/llms.txt">Agent guide (<code>llms.txt</code>)</a> &middot; <a id="maize-synth-dl-manifest" href="https://data.schnablelab.org/v4.0/manifest.json">Manifest (<code>manifest.json</code>)</a> &middot; <a id="maize-synth-dl-license" href="https://data.schnablelab.org/v4.0/LICENSE.md">CC0 License</a> &middot; <a id="maize-synth-dl-attr" href="https://data.schnablelab.org/v4.0/ATTRIBUTIONS.md">Attributions</a> &middot; <a id="maize-synth-dl-cite" href="https://data.schnablelab.org/v4.0/CITATION.cff">Citation (<code>CITATION.cff</code>)</a></li>
+        <li>CLI &amp; MCP server: <code>pip install "plantpheno[mcp]"</code> &rarr; <code>plantpheno annotate degs.tsv --species maize</code> or <code>uvx --from "plantpheno[mcp]" plantpheno mcp</code></li>
+      </ul>
+    </div>
+  </details>
+
+  <details class="maize-synth-downloads">
+    <summary>How to interpret evidence tiers &amp; ortholog badges</summary>
+    <div class="maize-synth-downloads-body">
+      <p>Evidence badges summarize the strongest evidence assembled for the gene record as a whole; individual sentences in the annotation abstract may combine focal, ortholog, and expression context. Standard templates (<em>No assembled functional evidence</em>, <em>Transposable element</em>, <em>Non-protein-coding</em>) indicate no functional evidence was assembled in this release, not biological absence.</p>
+      <ul>
+        <li><strong>Ortholog tiers:</strong> <em>Syntenic</em> (conserved collinear synteny), <em>Phylogenetic</em> (reconciled 6-species OrthoFinder gene trees), <em>RBH</em> (strict reciprocal best hit), <em>Comparative</em> (translocation rescues &amp; compact co-ortholog sets).</li>
+        <li><strong>Reproducible links:</strong> &ldquo;Copy link&rdquo; pins the exact release version (<code>?release=...</code>) so links cited in papers or GWAS tables remain stable across future updates.</li>
       </ul>
     </div>
   </details>

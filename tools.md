@@ -22,9 +22,9 @@ This page collects lab tools currently available on this site.
   </a>
 
   <a class="tools-card" href="{{ site.baseurl }}/tools/gene-function-summaries/">
-    <h2 class="tools-card__title">Gene Function Summaries</h2>
+    <h2 class="tools-card__title">PlantPheno — Gene Function Summaries</h2>
     <p class="tools-card__desc">
-      Known and inferred phenotypes and functions of genes searchable by gene name or gene model ID.
+      Literature-first gene function &amp; phenotype atlas across maize, sorghum, rice, Setaria, Arabidopsis, and Chlamydomonas, with trait search, GWAS/BED batch annotation, and CC0 1.0 downloads.
     </p>
   </a>
 </div>

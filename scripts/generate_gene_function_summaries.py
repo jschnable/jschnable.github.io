@@ -20,8 +20,10 @@ from __future__ import annotations
 
 import argparse
 import csv
+import gc
 import gzip
 import json
+import os
 import re
 import shutil
 import sqlite3
@@ -154,7 +156,7 @@ def fnv1a(value: str) -> int:
 def write_gz(path: Path, payload: object) -> int:
     path.parent.mkdir(parents=True, exist_ok=True)
     raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    data = gzip.compress(raw, compresslevel=9, mtime=0)
+    data = gzip.compress(raw, compresslevel=5, mtime=0)
     path.write_bytes(data)
     return len(data)
 
@@ -296,30 +298,66 @@ def load_key_papers(conn: sqlite3.Connection, species: str, authors: dict[str, d
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--v2-root", type=Path, default=DEFAULT_V2)
+    ap.add_argument("--db", type=Path, default=None, help="Optional explicit SQLite DB path (default: <v2-root>/data/processed/geneannot_v2.sqlite)")
     ap.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     ap.add_argument("--version", default="", help="Optional release version label stored in metadata.json")
-    ap.add_argument("--species", nargs="+", default=[c.key for c in SPECIES], choices=[c.key for c in SPECIES])
+    species_choices = [c.key for c in SPECIES] + [c.species for c in SPECIES]
+    ap.add_argument("--species", nargs="+", default=[c.key for c in SPECIES], choices=species_choices)
     ap.add_argument("--build-pagefind", action="store_true", help="Build Pagefind static full-text search index")
+    ap.add_argument(
+        "--pagefind-records-out",
+        type=Path,
+        default=None,
+        help="Write Pagefind JSONL records to this path and skip invoking Node (caller runs Pagefind after Python exits).",
+    )
+    ap.add_argument(
+        "--pagefind-max-fragments",
+        type=int,
+        default=1000,
+        help="Maximum Pagefind fragment files to bundle into (default: 1000).",
+    )
+    ap.add_argument(
+        "--preserve-pagefind",
+        action="store_true",
+        help="Explicitly keep an existing Pagefind index in metadata.json when not rebuilding it.",
+    )
+    ap.add_argument(
+        "--no-background-qos",
+        action="store_true",
+        help="Run at default foreground priority instead of macOS background QoS.",
+    )
     args = ap.parse_args(argv)
+    if not args.no_background_qos:
+        try:
+            os.nice(15)
+        except OSError:
+            pass
+        if sys.platform == "darwin":
+            subprocess.run(["taskpolicy", "-b", "-p", str(os.getpid())], check=False)
 
     root = args.v2_root.resolve()
     if str(root) not in sys.path:
         sys.path.insert(0, str(root))
 
-    from geneannot_v2.evidence.packet_builder import preferred_summary_names_for_species
+    from geneannot_v2.evidence.packet_builder import (
+        V11_MAX_ORTHOLOGS_PER_SPECIES,
+        preferred_summary_names_for_species,
+    )
     from geneannot_v2.export.release import (
-        _load_domains_and_pathways,
         _load_expression_highlights,
         _load_model_notes,
         _load_orthologs,
         _load_paper_counts,
-        _load_supplement_evidence,
+        _load_supplement_counts,
+        load_export_aliases,
     )
 
-    selected = [c for c in SPECIES if c.key in set(args.species)]
+    selected_keys = {KEY_OF.get(s, s) for s in args.species}
+    selected = [c for c in SPECIES if c.key in selected_keys]
     selected_sp_names = [c.species for c in selected]
 
-    conn = sqlite3.connect(f"file:{root / 'data/processed/geneannot_v2.sqlite'}?mode=ro", uri=True, timeout=60)
+    db_path = (args.db or (root / "data/processed/geneannot_v2.sqlite")).resolve()
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=60)
     authors_path = root / "data/processed/paper_authors/key_paper_authors.tsv"
     authors = {}
     if authors_path.is_file():
@@ -375,21 +413,15 @@ def main(argv: list[str] | None = None) -> int:
                 genes[gid]["n"] = name
         all_genes[c.species] = genes
 
-    # 2. Load structured supplement evidence + cross-species orthologs (characterized first!)
-    supp_rows = _load_supplement_evidence(conn, selected_sp_names, valid_genes)
-    supp_by_gene: dict[tuple[str, str], list] = defaultdict(list)
-    supp_total_by_gene: dict[tuple[str, str], int] = defaultdict(int)
-    for sr in supp_rows:
-        sk = (sr["species"], sr["gene_id"])
-        supp_total_by_gene[sk] += 1
-        if len(supp_by_gene[sk]) < 5:
-            supp_by_gene[sk].append([sr["evidence_type"], sr["fact_text"], sr["pmid"], sr["pmc_id"], sr["pub_year"]])
+    # 2. Load internal supplement counts (no third-party supplement text redistributed) + cross-species orthologs
+    supp_total_by_gene = _load_supplement_counts(conn, selected_sp_names, valid_genes)
 
     ortho_rows = _load_orthologs(conn, selected_sp_names, valid_genes)
-    lit_genes = {k for k, (n_tot, n_pri) in paper_counts.items() if n_pri > 0 or n_tot > 0}
+    lit_genes = {k for k, (_n_tot, n_pri) in paper_counts.items() if n_pri > 0}
     has_ortho_lit: set[tuple[str, str]] = set()
-    tier_code = {"syntenic": "s", "rbh": "r", "orthodb": "o"}
-    tier_rank = {"syntenic": 1, "rbh": 2, "orthodb": 3}
+    tier_code = {"syntenic": "s", "phylogenetic": "p", "rbh": "r", "comparative": "c"}
+
+    from geneannot_v2.export.release import ortholog_rank_key
 
     # Sort orthologs per source gene so experimentally characterized orthologs appear FIRST
     ortho_rows_ranked = sorted(
@@ -401,12 +433,13 @@ def main(argv: list[str] | None = None) -> int:
             if paper_counts.get((o["target_species"], o["target_gene_id"]), (0, 0))[1] > 0
             else (1 if supp_total_by_gene.get((o["target_species"], o["target_gene_id"]), 0) > 0 else 2),
             -paper_counts.get((o["target_species"], o["target_gene_id"]), (0, 0))[1],
-            tier_rank[o["ortholog_tier"]],
+            ortholog_rank_key(o["ortholog_tier"], o["relationship_type"], o["source"]),
             o["target_species"],
             o["target_gene_id"],
         ),
     )
     orthologs_by_gene: dict[tuple[str, str], dict[str, list]] = defaultdict(lambda: defaultdict(list))
+    ortholog_overflow_by_gene: dict[tuple[str, str], dict[str, int]] = defaultdict(lambda: defaultdict(int))
     for o in ortho_rows_ranked:
         src = (o["source_species"], o["source_gene_id"])
         tgt = (o["target_species"], o["target_gene_id"])
@@ -415,13 +448,15 @@ def main(argv: list[str] | None = None) -> int:
         t_rec = all_genes[tgt[0]][tgt[1]]
         t_key = KEY_OF[tgt[0]]
         bucket = orthologs_by_gene[src][t_key]
-        if len(bucket) < 5:
+        if len(bucket) < V11_MAX_ORTHOLOGS_PER_SPECIES:
             t_pri = paper_counts.get(tgt, (0, 0))[1]
             t_supp = supp_total_by_gene.get(tgt, 0)
             entry = [tgt[1], t_rec["n"], t_rec["p"], tier_code[o["ortholog_tier"]]]
             if t_pri or t_supp:
                 entry.extend([t_pri, t_supp])
             bucket.append(entry)
+        else:
+            ortholog_overflow_by_gene[src][t_key] += 1
 
     # Finalize evidence codes now that ortholog literature and supplement counts are known
     for sp, genes in all_genes.items():
@@ -429,8 +464,6 @@ def main(argv: list[str] | None = None) -> int:
             pver, prof = raw_profiles[(sp, gid)]
             n_tot, n_pri = paper_counts.get((sp, gid), (0, 0))
             n_supp = supp_total_by_gene.get((sp, gid), 0)
-            if n_supp:
-                g["ns"] = n_supp
             g["e"] = _classify_web_evidence(
                 prompt_version=pver,
                 profile=prof,
@@ -440,12 +473,12 @@ def main(argv: list[str] | None = None) -> int:
                 n_supp=n_supp,
             )
 
-    # 3. Load compact expression highlights, localizations & domain/pathway chips
+    # 3. Load compact bulk/diurnal/cell-type expression highlights + reference model notes
+    # (third-party localizations, domains, and pathways excluded from public distribution)
     expr_by_gene: dict[tuple[str, str], dict] = {}
     for row in _load_expression_highlights(conn, selected_sp_names, valid_genes):
         tissues = json.loads(row["top_tissues_json"])
         cells = json.loads(row["enriched_cell_types_json"])
-        locs = json.loads(row.get("localizations_json") or "[]")
         compact_expr: dict = {}
         if tissues:
             compact_expr["t"] = [[t["tissue"], t["tpm"]] for t in tissues[:5]]
@@ -453,28 +486,15 @@ def main(argv: list[str] | None = None) -> int:
             compact_expr["d"] = row["diurnal_peak"]
         if cells:
             compact_expr["c"] = cells[:3]
-        if locs:
-            compact_expr["loc"] = locs[:3]
         if compact_expr:
             expr_by_gene[(row["species"], row["gene_id"])] = compact_expr
 
-    dom_rows, pw_rows = _load_domains_and_pathways(conn, selected_sp_names, valid_genes)
     model_note_rows = _load_model_notes(conn, selected_sp_names, valid_genes)
     model_notes_by_gene: dict[tuple[str, str], list] = defaultdict(list)
     for nr in model_note_rows:
         model_notes_by_gene[(nr["species"], nr["gene_id"])].append(
             [nr["note_type"], nr["reference_accession"], nr["partner_gene_id"], nr["summary_text"]]
         )
-    dom_by_gene: dict[tuple[str, str], list] = defaultdict(list)
-    for r in dom_rows:
-        lst = dom_by_gene[(r["species"], r["gene_id"])]
-        if len(lst) < 6:
-            lst.append([r["interpro_id"], r["name"]])
-    pw_by_gene: dict[tuple[str, str], list] = defaultdict(list)
-    for r in pw_rows:
-        lst = pw_by_gene[(r["species"], r["gene_id"])]
-        if len(lst) < 5:
-            lst.append([r["pathway_id"], r["pathway_label"], r["source"]])
 
     out = args.output_dir
     out.mkdir(parents=True, exist_ok=True)
@@ -484,10 +504,17 @@ def main(argv: list[str] | None = None) -> int:
 
     meta_species = []
     pf_tmp = None
+    pf_records_path: Path | None = None
     pf_fh = None
-    if args.build_pagefind:
+    pf_count = 0
+    if args.pagefind_records_out is not None:
+        pf_records_path = args.pagefind_records_out
+        pf_records_path.parent.mkdir(parents=True, exist_ok=True)
+        pf_fh = pf_records_path.open("w", encoding="utf-8")
+    elif args.build_pagefind:
         pf_tmp = Path(tempfile.mkdtemp(prefix="pagefind_records_"))
-        pf_fh = (pf_tmp / "records.jsonl").open("w", encoding="utf-8")
+        pf_records_path = pf_tmp / "records.jsonl"
+        pf_fh = pf_records_path.open("w", encoding="utf-8")
 
     for c in selected:
         genes = all_genes[c.species]
@@ -495,16 +522,12 @@ def main(argv: list[str] | None = None) -> int:
         for gid, g in genes.items():
             if papers.get(gid):
                 g["k"] = papers[gid]
-            if (c.species, gid) in supp_by_gene:
-                g["u"] = supp_by_gene[(c.species, gid)]
             if (c.species, gid) in orthologs_by_gene:
                 g["o"] = dict(orthologs_by_gene[(c.species, gid)])
+            if (c.species, gid) in ortholog_overflow_by_gene:
+                g["ox"] = dict(ortholog_overflow_by_gene[(c.species, gid)])
             if (c.species, gid) in expr_by_gene:
                 g["x"] = expr_by_gene[(c.species, gid)]
-            if (c.species, gid) in dom_by_gene:
-                g["d"] = dom_by_gene[(c.species, gid)]
-            if (c.species, gid) in pw_by_gene:
-                g["w"] = pw_by_gene[(c.species, gid)]
             if (c.species, gid) in model_notes_by_gene:
                 g["m"] = model_notes_by_gene[(c.species, gid)]
 
@@ -513,17 +536,36 @@ def main(argv: list[str] | None = None) -> int:
             shards[fnv1a(gid.lower()) % GENE_SHARDS][gid] = {k: v for k, v in g.items() if v}
         gene_bytes = sum(write_gz(out / c.key / "genes" / f"{i:03d}.json.gz", recs) for i, recs in shards.items())
 
-        names = load_names(conn, c.species, genes)
-        by_compact: dict[str, dict[str, tuple]] = defaultdict(dict)
-        for k, gmap in names.items():
-            for gid, v in gmap.items():
-                by_compact[compact_key(k)].setdefault(gid, v)
+        # Use the exact same authoritative alias QC & override engine as SQLite/Parquet
+        alias_type_labels = {
+            "gene_model_id": "gene model ID",
+            "previous_model_id": "other gene model ID",
+            "transcript_id": "transcript ID",
+            "preferred_name": "preferred name",
+            "gene_symbol": "gene symbol",
+            "synonym": "synonym",
+            "literature_name": "literature name",
+            "identifier": "identifier",
+        }
+        pref_map = {gid: g["n"] for gid, g in genes.items()}
+        u_rows, a_rows = load_export_aliases(conn, c.species, set(genes.keys()), pref_map)
+        names: dict[str, dict[str, tuple[str, str]]] = defaultdict(dict)
+        by_compact: dict[str, dict[str, tuple[str, str]]] = defaultdict(dict)
+        for row in (*u_rows, *a_rows):
+            nk = row["alias_norm"]
+            ck = row["alias_norm_compact"]
+            gid = row["gene_id"]
+            lbl = row["alias"]
+            typ = alias_type_labels.get(row["alias_type"], row["alias_type"] or "identifier")
+            names[nk].setdefault(gid, (lbl, typ))
+            if ck:
+                by_compact[ck].setdefault(gid, (lbl, typ))
         buckets: dict[int, dict] = defaultdict(lambda: {"n": {}, "c": {}})
         for k, gmap in names.items():
             buckets[fnv1a(compact_key(k)) % LOOKUP_BUCKETS]["n"][k] = sorted([gid, *v] for gid, v in gmap.items())
         for ck, gmap in by_compact.items():
-            if ck not in names or set(names[ck]) != set(gmap):
-                buckets[fnv1a(ck) % LOOKUP_BUCKETS]["c"][ck] = sorted([gid, *v] for gid, v in gmap.items())
+            # Always populate compact map so hyphen/punctuation-variant queries (e.g. opaque-2 -> opaque2) resolve reliably
+            buckets[fnv1a(ck) % LOOKUP_BUCKETS]["c"][ck] = sorted([gid, *v] for gid, v in gmap.items())
         lookup_bytes = sum(write_gz(out / c.key / "lookup" / f"{i:02d}.json.gz", b) for i, b in buckets.items())
 
         # Autocomplete index: named/literature genes for fast typeahead
@@ -558,15 +600,12 @@ def main(argv: list[str] | None = None) -> int:
             for gid, g in genes.items():
                 if g["e"] in ("none", "te", "npc"):
                     continue  # skip boilerplate templates from keyword search index
-                dom_txt = " ".join(d[1] for d in g.get("d", []))
-                pw_txt = " ".join(w[1] for w in g.get("w", []))
-                supp_txt = " ".join(u[1] for u in g.get("u", [])[:3])
-                # Index phrase + sentence + domains + pathways + top supplement facts
+                # Index preferred name + gene ID + phrase + sentence
                 pf_fh.write(
                     json.dumps(
                         {
                             "url": f"?species={c.key}&q={gid}",
-                            "content": f"{g['n']} {gid}. {g['p']}. {g['s']} {dom_txt} {pw_txt} {supp_txt}".strip(),
+                            "content": f"{g['n']} {gid}. {g['p']}. {g['s']}".strip(),
                             "meta": {
                                 "gene_id": gid,
                                 "species": c.key,
@@ -584,6 +623,7 @@ def main(argv: list[str] | None = None) -> int:
                     )
                     + "\n"
                 )
+                pf_count += 1
 
         ambiguous = sum(1 for gmap in names.values() if len(gmap) > 1)
         meta = {
@@ -595,10 +635,8 @@ def main(argv: list[str] | None = None) -> int:
             "ambiguous_names": ambiguous,
             "autocomplete_count": len(ac_rows),
             "genes_with_key_papers": sum(1 for g in genes.values() if g.get("k")),
-            "genes_with_supplements": sum(1 for g in genes.values() if g.get("u")),
             "genes_with_orthologs": sum(1 for g in genes.values() if g.get("o")),
             "genes_with_expression": sum(1 for g in genes.values() if g.get("x")),
-            "genes_with_domains": sum(1 for g in genes.values() if g.get("d")),
             "genes_with_model_notes": sum(1 for g in genes.values() if g.get("m")),
             "gene_shards": len(shards),
             "lookup_buckets": len(buckets),
@@ -616,29 +654,70 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"{c.label}: {meta['gene_count']:,} genes, {meta['lookup_count']:,} names, "
             f"{meta['genes_with_key_papers']:,} key papers, {meta['genes_with_orthologs']:,} orthologs, "
-            f"{meta['genes_with_expression']:,} expr, {meta['genes_with_domains']:,} domains; "
+            f"{meta['genes_with_expression']:,} expr; "
             f"{(gene_bytes + lookup_bytes + region_bytes + ac_bytes) / 1e6:.1f} MB gz",
             flush=True,
         )
 
+    key_paper_run = run[0] if run else None
+    conn.close()
+
     pagefind_bytes = 0
     has_pagefind = False
     pf_out = out / "pagefind"
-    if pf_fh is not None and pf_tmp is not None:
+    if pf_fh is not None:
         pf_fh.close()
+
+    if args.pagefind_records_out is not None:
+        print(f"Wrote {pf_count:,} Pagefind search records to {pf_records_path}", flush=True)
+    elif args.build_pagefind and pf_tmp is not None and pf_records_path is not None:
+        # Release large in-memory gene/ortholog/alias maps before launching Node/Pagefind
+        all_genes.clear()
+        valid_genes.clear()
+        raw_profiles.clear()
+        paper_counts.clear()
+        supp_total_by_gene.clear()
+        ortho_rows.clear()
+        ortho_rows_ranked.clear()
+        orthologs_by_gene.clear()
+        ortholog_overflow_by_gene.clear()
+        expr_by_gene.clear()
+        model_note_rows.clear()
+        model_notes_by_gene.clear()
+        authors.clear()
+        gc.collect()
+
         if pf_out.exists():
             shutil.rmtree(pf_out)
-        print("Building Pagefind full-text search index...", flush=True)
+        print(
+            f"Building Pagefind full-text search index ({pf_count:,} records, maxFragments={args.pagefind_max_fragments})...",
+            flush=True,
+        )
         subprocess.run(
-            ["node", str(PAGEFIND_BUILDER), str(pf_tmp / "records.jsonl"), str(pf_out)],
+            [
+                "node",
+                str(PAGEFIND_BUILDER),
+                str(pf_records_path),
+                str(pf_out),
+                str(args.pagefind_max_fragments),
+            ],
             check=True,
         )
         shutil.rmtree(pf_tmp)
-        pagefind_bytes = sum(p.stat().st_size for p in pf_out.rglob("*") if p.is_file())
+        stats_path = pf_out / "pagefind-stats.json"
+        if stats_path.is_file():
+            pagefind_bytes = int(json.loads(stats_path.read_text(encoding="utf-8")).get("total_bytes") or 0)
         has_pagefind = True
         print(f"Pagefind index built: {pagefind_bytes / 1e6:.1f} MB in {pf_out}", flush=True)
-    elif (pf_out / "pagefind.js").is_file():
-        pagefind_bytes = sum(p.stat().st_size for p in pf_out.rglob("*") if p.is_file())
+    elif args.preserve_pagefind and (pf_out / "pagefind.js").is_file():
+        stats_path = pf_out / "pagefind-stats.json"
+        if stats_path.is_file():
+            pagefind_bytes = int(json.loads(stats_path.read_text(encoding="utf-8")).get("total_bytes") or 0)
+        elif (out / "metadata.json").is_file():
+            try:
+                pagefind_bytes = int(json.loads((out / "metadata.json").read_text(encoding="utf-8")).get("pagefind_bytes") or 0)
+            except Exception:
+                pagefind_bytes = 0
         has_pagefind = True
         print(f"Preserving existing Pagefind index: {pagefind_bytes / 1e6:.1f} MB in {pf_out}", flush=True)
 
@@ -647,7 +726,7 @@ def main(argv: list[str] | None = None) -> int:
         "release_version": args.version or datetime.now(timezone.utc).strftime("%Y%m%d"),
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "source": "GeneAnnotation v2",
-        "key_paper_run": run[0] if run else None,
+        "key_paper_run": key_paper_run,
         "lookup_buckets": LOOKUP_BUCKETS,
         "gene_shards": GENE_SHARDS,
         "has_pagefind": has_pagefind,
@@ -657,7 +736,6 @@ def main(argv: list[str] | None = None) -> int:
     (out / "metadata.json").write_text(json.dumps(metadata, indent=1) + "\n", encoding="utf-8")
     total = sum(m["gene_bytes"] + m["lookup_bytes"] + m["region_bytes"] + m["autocomplete_bytes"] for m in meta_species) + pagefind_bytes
     print(f"Total static site data: {total / 1e6:.1f} MB in {out}")
-    conn.close()
     return 0
 
 

@@ -2,8 +2,30 @@
   const root = document.querySelector(".maize-synth-tool");
   if (!root) return;
 
-  const urlDataOverride = new URLSearchParams(window.location.search).get("data");
-  const dataBase = (urlDataOverride || root.dataset.dataurl || "/gene-function-data").replace(/\/$/, "");
+  const configuredRoot = (root.dataset.dataurl || "https://data.schnablelab.org").replace(/\/$/, "");
+  const isLocalDev = window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1";
+  const pageParams = new URLSearchParams(window.location.search);
+  const rawRelease = (pageParams.get("release") || "").trim();
+  const pinnedRelease = /^v\d+(?:\.\d+)*(?:-[a-z0-9._-]+)?$/i.test(rawRelease) ? rawRelease : "";
+  // Only allow ?data= override on local development hosts, verified via parsed URL origin (blocks /\evil.com bypasses)
+  let safeLocalOverride = "";
+  if (isLocalDev) {
+    const rawDataOverride = (pageParams.get("data") || "").trim();
+    if (rawDataOverride && !rawDataOverride.includes("\\")) {
+      try {
+        const parsed = new URL(rawDataOverride, window.location.origin);
+        if (
+          (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+          (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1")
+        ) {
+          safeLocalOverride = parsed.href.replace(/\/$/, "");
+        }
+      } catch (_e) {
+        safeLocalOverride = "";
+      }
+    }
+  }
+  let dataBase = safeLocalOverride || (pinnedRelease ? `${configuredRoot}/${pinnedRelease}` : configuredRoot);
   const issueRepo = (root.dataset.issueRepo || "https://github.com/jschnable/gene-function-data").replace(/\/$/, "");
 
   const speciesConfig = {
@@ -43,7 +65,7 @@
   const idPatterns = [
     [/^(?:Zm00001[a-z]{1,2}\d+|GRMZM\d+G\d+|AC\d+\.\d+_FG\d+)/i, "maize"],
     [/^(?:Os\d{2}g\d{7}|LOC_Os\d{2}g\d{5})/i, "rice"],
-    [/^(?:Sobic\.\d+G\d+|Sb\d+g\d+)/i, "sorghum"],
+    [/^(?:Sobic\.(?:\d+G|K)\d+|Sb\d+g\d+)/i, "sorghum"],
     [/^(?:Seita\.\d+G\d+|Si\d+m|SETIT_|Sevir\.)/i, "setaria"],
     [/^AT[1-5CM]G\d{5}/i, "arabidopsis"],
     [/^Cre\d{2}\.g\d+/i, "chlamydomonas"],
@@ -51,18 +73,21 @@
 
   const evidenceMeta = {
     lit: { label: "Direct literature", cls: "tier-lit", desc: "Primary experimental studies of this gene in this species" },
-    supp: { label: "Supplement experimental", cls: "tier-supp", desc: "Curated mutant-screen, ionomics, proteomics, or GWAS supplement evidence" },
+    supp: { label: "High-throughput / supplement evidence", cls: "tier-supp", desc: "Mutant-screen, ionomics, proteomics, or GWAS supplementary evidence" },
     bg_lit: { label: "Background literature", cls: "tier-bg", desc: "Cited as background in published plant literature" },
-    ortho: { label: "Ortholog inferred", cls: "tier-ortho", desc: "Inferred from characterized cross-species ortholog(s) and domains" },
+    ortho: { label: "Ortholog-supported inference", cls: "tier-ortho", desc: "Inference supported by cross-species ortholog literature and domains" },
     inferred: { label: "Domain / expression inferred", cls: "tier-inf", desc: "Inferred from protein domains, GO, and expression" },
-    none: { label: "No functional evidence", cls: "tier-tpl", desc: "No functional evidence available; standard summary" },
+    none: { label: "No assembled functional evidence", cls: "tier-tpl", desc: "No functional evidence assembled in this release; standard summary" },
     te: { label: "Transposable element", cls: "tier-tpl", desc: "Annotated as a transposable element; standard summary" },
-    npc: { label: "Non-protein-coding", cls: "tier-tpl", desc: "Non-protein-coding gene without functional evidence" },
+    npc: { label: "Non-protein-coding", cls: "tier-tpl", desc: "Non-protein-coding gene without assembled functional evidence" },
   };
-  const orthoTierLabels = { s: "Syntenic", r: "RBH", o: "OrthoDB" };
+  const orthoTierLabels = { s: "Syntenic", p: "Phylogenetic", r: "RBH", c: "Comparative" };
   const templateTiers = new Set(["none", "te", "npc"]);
   const MAX_REGION_ROWS = 2000;
+  const MAX_CACHE_ENTRIES = 80;
   const pageTitle = document.title;
+  let searchSeq = 0;
+  let batchSeq = 0;
 
   // DOM refs
   const $ = (id) => document.getElementById(id);
@@ -86,13 +111,9 @@
     phrase: $("maize-synth-phrase"),
     sentence: $("maize-synth-sentence"),
     abstract: $("maize-synth-abstract"),
-    suppSection: $("maize-synth-supp-section"),
-    supp: $("maize-synth-supp"),
     exprSection: $("maize-synth-expr-section"),
     exprBars: $("maize-synth-expr-bars"),
     exprTags: $("maize-synth-expr-tags"),
-    domainsSection: $("maize-synth-domains-section"),
-    domains: $("maize-synth-domains"),
     orthologsSection: $("maize-synth-orthologs-section"),
     orthologs: $("maize-synth-orthologs"),
     papersSection: $("maize-synth-papers-section"),
@@ -216,16 +237,43 @@
     node.dataset.kind = kind || "info";
   }
 
+  function setSafeExcerpt(node, excerptHtml) {
+    // Only allow <mark> highlighting from Pagefind excerpts; strip all other tags safely.
+    node.textContent = "";
+    const parts = String(excerptHtml || "").split(/(<\/?mark>)/gi);
+    let inMark = false;
+    for (const part of parts) {
+      if (part.toLowerCase() === "<mark>") {
+        inMark = true;
+      } else if (part.toLowerCase() === "</mark>") {
+        inMark = false;
+      } else if (part) {
+        const clean = part.replace(/<[^>]*>/g, "");
+        if (clean) {
+          node.append(inMark ? el("mark", { text: clean }) : document.createTextNode(clean));
+        }
+      }
+    }
+  }
+
   async function fetchJson(path, options) {
     const opts = options || {};
     const url = opts.versioned === false ? path : `${path}?v=${encodeURIComponent(dataVersion)}`;
-    if (fileCache.has(url)) return fileCache.get(url);
+    if (fileCache.has(url)) {
+      const hit = fileCache.get(url);
+      fileCache.delete(url);
+      fileCache.set(url, hit);
+      return hit;
+    }
     const promise = (async () => {
       const response = await fetch(url, { cache: opts.versioned === false ? "no-cache" : "force-cache" });
       if (!response.ok) throw new Error(`HTTP ${response.status} loading ${url}`);
       const bytes = new Uint8Array(await response.arrayBuffer());
       let text;
       if (bytes[0] === 0x1f && bytes[1] === 0x8b) {
+        if (typeof DecompressionStream === "undefined") {
+          throw new Error("Your browser does not support DecompressionStream; please update your browser or download the SQLite/Parquet files directly.");
+        }
         const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
         text = await new Response(stream).text();
       } else {
@@ -234,21 +282,65 @@
       return JSON.parse(text);
     })();
     fileCache.set(url, promise);
+    while (fileCache.size > MAX_CACHE_ENTRIES) {
+      const oldestKey = fileCache.keys().next().value;
+      fileCache.delete(oldestKey);
+    }
     promise.catch(() => fileCache.delete(url));
     return promise;
   }
 
   async function loadMetadata() {
     if (!metadata) {
+      // Resolve atomic latest.json pointer unless local dev override or explicit ?release=vX.Y was given
+      if (!safeLocalOverride && !pinnedRelease) {
+        try {
+          const ptr = await fetchJson(`${configuredRoot}/latest.json`, { versioned: false });
+          if (ptr && typeof ptr.base_url === "string" && ptr.base_url.startsWith(configuredRoot + "/")) {
+            dataBase = ptr.base_url.replace(/\/$/, "");
+          } else if (ptr && typeof ptr.release_version === "string" && /^v\d+(?:\.\d+)*(?:-[a-z0-9._-]+)?$/i.test(ptr.release_version)) {
+            dataBase = `${configuredRoot}/${ptr.release_version}`;
+          }
+        } catch (_e) {
+          // Local static release directory without latest.json falls back cleanly to dataBase/metadata.json
+        }
+      }
       metadata = await fetchJson(`${dataBase}/metadata.json`, { versioned: false });
       dataVersion = metadata.generated_at || "";
       availableSpecies = (metadata.species || []).map((s) => s.key);
       // Sync download links
-      $("maize-synth-dl-sqlite").href = `${dataBase}/plant_gene_functions.sqlite.gz`;
-      const dlPq = $("maize-synth-dl-parquet");
-      if (dlPq) dlPq.href = `${dataBase}/parquet/genes.parquet`;
-      $("maize-synth-dl-llms").href = `${dataBase}/llms.txt`;
-      $("maize-synth-dl-manifest").href = `${dataBase}/manifest.json`;
+      const dlSq = $("maize-synth-dl-sqlite");
+      if (dlSq) dlSq.href = `${dataBase}/plant_gene_functions.sqlite.gz`;
+      const dlPqs = $("maize-synth-dl-parquets");
+      if (dlPqs) {
+        const pqTables = [
+          "genes",
+          "gene_aliases",
+          "ambiguous_aliases",
+          "gene_locations",
+          "gene_orthologs",
+          "gene_key_papers",
+          "gene_expression_highlights",
+          "gene_model_notes",
+        ];
+        dlPqs.innerHTML = "";
+        pqTables.forEach((tbl, i) => {
+          if (i > 0) dlPqs.append(document.createTextNode(" · "));
+          dlPqs.append(el("a", { href: `${dataBase}/parquet/${tbl}.parquet` }, [el("code", { text: tbl })]));
+        });
+      }
+      const dlSchema = $("maize-synth-dl-schema");
+      if (dlSchema) dlSchema.href = `${dataBase}/SCHEMA.md`;
+      const dlLlms = $("maize-synth-dl-llms");
+      if (dlLlms) dlLlms.href = `${dataBase}/llms.txt`;
+      const dlMan = $("maize-synth-dl-manifest");
+      if (dlMan) dlMan.href = `${dataBase}/manifest.json`;
+      const dlLic = $("maize-synth-dl-license");
+      if (dlLic) dlLic.href = `${dataBase}/LICENSE.md`;
+      const dlAttr = $("maize-synth-dl-attr");
+      if (dlAttr) dlAttr.href = `${dataBase}/ATTRIBUTIONS.md`;
+      const dlCite = $("maize-synth-dl-cite");
+      if (dlCite) dlCite.href = `${dataBase}/CITATION.cff`;
       const flatWrap = $("maize-synth-dl-flat");
       const flatRow = $("maize-synth-dl-flat-row");
       if (flatWrap && flatRow && (metadata.species || []).length) {
@@ -265,26 +357,93 @@
     return metadata;
   }
 
-  async function lookupNameInSpecies(species, normalized) {
+  async function lookupNameInSpecies(species, normalized, mode) {
     const meta = await loadMetadata();
     const compact = compactKey(normalized);
     if (!compact) return null;
     const bucket = pad(fnv1a(compact) % meta.lookup_buckets, 2);
     const data = await fetchJson(`${dataBase}/${species}/lookup/${bucket}.json.gz`);
-    return data.n[normalized] || data.c[compact] || null;
+    if (mode === "exact") {
+      return (data.n && data.n[normalized]) || null;
+    }
+    return (data.c && data.c[compact]) || null;
   }
 
-  async function resolveNameInSpecies(species, normalized) {
+  function isModelIdLike(s) {
+    return idPatterns.some(([re]) => re.test(s));
+  }
+
+  function isoformCandidates(normalized) {
     const cands = [normalized];
-    for (const re of [/^(.*)\.\d+\.p$/, /^(.*)\.(\d+)$/, /^(.*)_[tp]\d+$/, /^(os\d\dg\d{7})-\d+$/]) {
-      const m = normalized.match(re);
-      if (m && !cands.includes(m[1])) cands.push(m[1]);
+    if (isModelIdLike(normalized)) {
+      for (const re of [/^(.*)\.\d+\.p$/, /^(.*)\.(\d+)$/, /^(.*)_[tp]\d+$/, /^(os\d\dg\d{7})-\d+$/]) {
+        const m = normalized.match(re);
+        if (m && !cands.includes(m[1])) cands.push(m[1]);
+      }
     }
+    return cands;
+  }
+
+  async function resolveAcrossSpecies(targetSpecies, rawQuery) {
+    const q = normalizeQuery(rawQuery);
+    const cands = isoformCandidates(q);
+    // Pass 1: exact normalized spelling across all target species (matches SQLite resolver)
     for (const val of cands) {
-      const hits = await lookupNameInSpecies(species, val);
-      if (hits) return hits;
+      const settled = await Promise.allSettled(
+        targetSpecies.map(async (sp) => ({ sp, hits: (await lookupNameInSpecies(sp, val, "exact")) || [] }))
+      );
+      const failed = [];
+      const flat = [];
+      const seen = new Set();
+      settled.forEach((res, idx) => {
+        if (res.status !== "fulfilled") {
+          failed.push(targetSpecies[idx]);
+          return;
+        }
+        res.value.hits.forEach((h) => {
+          const dk = `${res.value.sp}:${h[0]}`;
+          if (!seen.has(dk)) {
+            seen.add(dk);
+            flat.push({ sp: res.value.sp, gid: h[0], label: h[1], typ: h[2] });
+          }
+        });
+      });
+      if (failed.length > 0) {
+        return { status: "lookup_error", failedSpecies: failed, hits: flat };
+      }
+      if (flat.length > 0) {
+        return { status: "ok", failedSpecies: [], hits: flat };
+      }
     }
-    return null;
+    // Pass 2: compact alphanumeric fallback across all target species (only if Pass 1 had 0 hits)
+    for (const val of cands) {
+      const settled = await Promise.allSettled(
+        targetSpecies.map(async (sp) => ({ sp, hits: (await lookupNameInSpecies(sp, val, "compact")) || [] }))
+      );
+      const failed = [];
+      const flat = [];
+      const seen = new Set();
+      settled.forEach((res, idx) => {
+        if (res.status !== "fulfilled") {
+          failed.push(targetSpecies[idx]);
+          return;
+        }
+        res.value.hits.forEach((h) => {
+          const dk = `${res.value.sp}:${h[0]}`;
+          if (!seen.has(dk)) {
+            seen.add(dk);
+            flat.push({ sp: res.value.sp, gid: h[0], label: h[1], typ: h[2] });
+          }
+        });
+      });
+      if (failed.length > 0) {
+        return { status: "lookup_error", failedSpecies: failed, hits: flat };
+      }
+      if (flat.length > 0) {
+        return { status: "ok", failedSpecies: [], hits: flat };
+      }
+    }
+    return { status: "ok", failedSpecies: [], hits: [] };
   }
 
   async function loadGene(species, geneId) {
@@ -294,11 +453,13 @@
     return data[geneId] || null;
   }
 
-  function geneHref(species, geneId) {
+  function geneHref(species, geneId, pinCurrentRelease = false) {
     const url = new URL(window.location.href);
     url.search = "";
     url.searchParams.set("species", species);
     url.searchParams.set("q", geneId);
+    const rel = pinnedRelease || (pinCurrentRelease && metadata && metadata.release_version) || "";
+    if (rel) url.searchParams.set("release", rel);
     return url.toString();
   }
 
@@ -321,10 +482,12 @@
     return `@article{${key},\n  author = {${authors || "Unknown"}},\n  title = {${title || ""}},\n  journal = {${journal || ""}},\n  year = {${year || ""}}${doi ? `,\n  doi = {${doi}}` : ""}${pmid ? `,\n  pmid = {${pmid}}` : ""}\n}`;
   }
 
-  async function openGene(species, geneId, pushUrl) {
+  async function openGene(species, geneId, pushUrl, expectedSeq) {
+    const seq = expectedSeq || ++searchSeq;
     setStatus(statusEl, `Loading ${geneId}...`, "info");
     acList.hidden = true;
     const rec = await loadGene(species, geneId);
+    if (seq !== searchSeq) return;
     if (!rec) {
       geneView = null;
       renderPanels();
@@ -340,18 +503,8 @@
     const ev = evidenceMeta[rec.e] || evidenceMeta.inferred;
     let evLabel = ev.label;
     if (rec.e === "lit" && rec.np) evLabel += ` · ${rec.np} primary ${rec.np === 1 ? "paper" : "papers"}`;
-    else if (rec.e === "supp" && rec.ns) evLabel += ` · ${rec.ns} curated ${rec.ns === 1 ? "fact" : "facts"}`;
     else if (rec.e === "bg_lit" && rec.nt) evLabel += ` · ${rec.nt} ${rec.nt === 1 ? "paper" : "papers"}`;
     fields.badges.append(el("span", { class: `maize-synth-badge ${ev.cls}`, title: ev.desc, text: evLabel }));
-    if (rec.e !== "supp" && rec.ns) {
-      fields.badges.append(
-        el("span", {
-          class: "maize-synth-badge tier-supp",
-          title: "Additional structured supplementary-table evidence",
-          text: `+ ${rec.ns} supplement ${rec.ns === 1 ? "fact" : "facts"}`,
-        })
-      );
-    }
     fields.badges.append(el("span", { class: "maize-synth-badge tier-sp", text: spInfo.label }));
 
     // Meta line (location + external DB)
@@ -367,12 +520,13 @@
     }
     parts.forEach((p) => fields.geneMeta.append(p));
 
-    // Share & Flag issue links
-    const href = geneHref(species, geneId);
-    shareEl.href = href;
+    // Share & Flag issue links (default Copy link pins the resolved release for reproducibility)
+    const href = geneHref(species, geneId, false);
+    const shareHref = geneHref(species, geneId, true);
+    shareEl.href = shareHref;
     const issueTitle = encodeURIComponent(`[Annotation feedback] ${spInfo.label} ${geneId}${rec.n && rec.n !== geneId ? ` (${rec.n})` : ""}`);
     const issueBody = encodeURIComponent(
-      `Gene: ${geneId} (${rec.n || geneId})\nSpecies: ${spInfo.label}\nRelease: ${(metadata && metadata.release_version) || ""}\nURL: ${href}\n\nWhat looks incorrect, or which paper/phenotype should be added?\n`
+      `Gene: ${geneId} (${rec.n || geneId})\nSpecies: ${spInfo.label}\nRelease: ${(metadata && metadata.release_version) || ""}\nURL: ${shareHref}\n\nWhat looks incorrect, or which paper/phenotype should be added?\n`
     );
     flagEl.href = `${issueRepo}/issues/new?title=${issueTitle}&body=${issueBody}`;
 
@@ -418,35 +572,10 @@
     fields.sentence.textContent = rec.s || "No statement available.";
     fields.abstract.textContent = rec.a || "No statement available.";
 
-    // Structured supplement evidence
-    if (fields.suppSection && fields.supp) {
-      fields.supp.innerHTML = "";
-      if (rec.u && rec.u.length) {
-        rec.u.forEach(([etype, fact, pmid, pmcId, year]) => {
-          const badgeTxt = (etype || "supplement").replace(/_/g, " ");
-          let citeNode = null;
-          if (pmid) {
-            citeNode = el("a", { href: `https://pubmed.ncbi.nlm.nih.gov/${encodeURIComponent(pmid)}/`, target: "_blank", rel: "noopener", text: `PMID:${pmid}` });
-          } else if (pmcId) {
-            citeNode = el("a", { href: `https://pmc.ncbi.nlm.nih.gov/articles/${encodeURIComponent(pmcId)}/`, target: "_blank", rel: "noopener", text: pmcId });
-          }
-          const li = el("li", {}, [
-            el("span", { class: "maize-synth-mini-pill pill-supp", text: badgeTxt }),
-            document.createTextNode(`${fact} `),
-            citeNode ? el("span", { class: "maize-synth-supp-cite" }, [citeNode, year ? document.createTextNode(` (${year})`) : null]) : null,
-          ]);
-          fields.supp.append(li);
-        });
-        fields.suppSection.hidden = false;
-      } else {
-        fields.suppSection.hidden = true;
-      }
-    }
-
-    // Expression & localization highlights
+    // Expression highlights (bulk TPM, diurnal peak, enriched cell types)
     fields.exprBars.innerHTML = "";
     fields.exprTags.innerHTML = "";
-    if (rec.x && ((rec.x.t && rec.x.t.length) || rec.x.d || (rec.x.c && rec.x.c.length) || (rec.x.loc && rec.x.loc.length))) {
+    if (rec.x && ((rec.x.t && rec.x.t.length) || rec.x.d || (rec.x.c && rec.x.c.length))) {
       const tissues = rec.x.t || [];
       const maxTpm = Math.max(...tissues.map((t) => t[1]), 1);
       tissues.forEach(([tissue, tpm]) => {
@@ -461,36 +590,11 @@
           ])
         );
       });
-      (rec.x.loc || []).forEach((lc) => fields.exprTags.append(el("span", { class: "maize-synth-chip chip-loc", text: `Localization: ${lc}` })));
       if (rec.x.d) fields.exprTags.append(el("span", { class: "maize-synth-chip chip-diurnal", text: `Diurnal: peaks ${rec.x.d}` }));
       (rec.x.c || []).forEach((ct) => fields.exprTags.append(el("span", { class: "maize-synth-chip chip-cell", text: ct })));
       fields.exprSection.hidden = false;
     } else {
       fields.exprSection.hidden = true;
-    }
-
-    // Domains & Pathways
-    fields.domains.innerHTML = "";
-    const doms = rec.d || [];
-    const pws = rec.w || [];
-    if (doms.length || pws.length) {
-      doms.forEach(([ipr, dname]) => {
-        fields.domains.append(
-          el("a", {
-            class: "maize-synth-chip chip-domain",
-            href: `https://www.ebi.ac.uk/interpro/entry/InterPro/${encodeURIComponent(ipr)}/`,
-            target: "_blank",
-            rel: "noopener",
-            text: `${dname} (${ipr})`,
-          })
-        );
-      });
-      pws.forEach(([, plabel, psrc]) => {
-        fields.domains.append(el("span", { class: "maize-synth-chip chip-pathway", title: psrc, text: plabel }));
-      });
-      fields.domainsSection.hidden = false;
-    } else {
-      fields.domainsSection.hidden = true;
     }
 
     // Cross-species orthologs (all 6 species, characterized first with evidence pills)
@@ -528,6 +632,17 @@
         ]);
         fields.orthologs.append(li);
       });
+      if (rec.ox && Object.keys(rec.ox).length) {
+        speciesOrder.forEach((spKey) => {
+          const extra = rec.ox[spKey];
+          if (!extra) return;
+          const label = (speciesConfig[spKey] || {}).label || spKey;
+          const li = el("li", { class: "maize-synth-ortho-overflow" }, [
+            el("em", { text: `+ ${extra} additional ${label} ${extra === 1 ? "ortholog" : "orthologs"} not shown` }),
+          ]);
+          fields.orthologs.append(li);
+        });
+      }
       fields.orthologsSection.hidden = fields.orthologs.children.length === 0;
     } else {
       fields.orthologsSection.hidden = true;
@@ -543,10 +658,17 @@
           ? el("a", { class: "maize-synth-paper-title", href: linkHref, target: "_blank", rel: "noopener", text: title || "Untitled" })
           : el("span", { class: "maize-synth-paper-title", text: title || "Untitled" });
         const bibBtn = el("button", { type: "button", class: "maize-synth-bib-btn", text: "BibTeX" });
-        bibBtn.addEventListener("click", () => {
-          navigator.clipboard?.writeText(paperBibtex(p));
-          bibBtn.textContent = "Copied";
-          setTimeout(() => { bibBtn.textContent = "BibTeX"; }, 1200);
+        bibBtn.addEventListener("click", async () => {
+          try {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+              await navigator.clipboard.writeText(paperBibtex(p));
+              bibBtn.textContent = "Copied";
+              setTimeout(() => { bibBtn.textContent = "BibTeX"; }, 1200);
+            }
+          } catch (_e) {
+            bibBtn.textContent = "Copy failed";
+            setTimeout(() => { bibBtn.textContent = "BibTeX"; }, 1200);
+          }
         });
         const li = el("li", {}, [
           category ? el("span", { class: "maize-synth-mini-pill pill-cat", text: category }) : null,
@@ -567,11 +689,11 @@
 
     // Subtle provenance footer
     if (fields.prov) {
-      const relVer = (metadata && metadata.release_version) || "v4.0";
+      const relVer = (metadata && metadata.release_version) || "";
       const modeTxt = templateTiers.has(rec.e)
         ? "deterministic standard template"
-        : (rec.r === 2 ? "ortholog-informed (Round 2)" : "direct-evidence (Round 1)");
-      fields.prov.textContent = `PlantPheno ${relVer} · ${modeTxt}`;
+        : (rec.r === 2 ? "ortholog-informed summary (Round 2)" : "focal-gene summary (Round 1)");
+      fields.prov.textContent = `PlantPheno${relVer ? " " + relVer : ""} · ${modeTxt}`;
       fields.prov.hidden = false;
     }
 
@@ -585,50 +707,69 @@
   async function runGeneSearch(rawQuery, selectedSpecies, pushUrl) {
     const q = normalizeQuery(rawQuery);
     if (!q) return;
-    await loadMetadata();
-    acList.hidden = true;
-    let searchSpecies = [];
-    if (selectedSpecies && selectedSpecies !== "all" && availableSpecies.includes(selectedSpecies)) {
-      searchSpecies = [selectedSpecies];
-    } else {
-      const inferred = inferSpecies(rawQuery);
-      searchSpecies = inferred ? [inferred] : availableSpecies;
-    }
-    setStatus(statusEl, `Searching ${searchSpecies.length === 1 ? speciesConfig[searchSpecies[0]].label : "all species"}...`, "info");
-    const results = await Promise.all(
-      searchSpecies.map(async (sp) => ({ sp, hits: (await resolveNameInSpecies(sp, q)) || [] }))
-    );
-    const flat = [];
-    results.forEach(({ sp, hits }) => hits.forEach((h) => flat.push({ sp, gid: h[0], label: h[1], typ: h[2] })));
-    if (flat.length === 0) {
+    const seq = ++searchSeq;
+    try {
+      await loadMetadata();
+      if (seq !== searchSeq) return;
+      acList.hidden = true;
+      let searchSpecies = [];
+      if (selectedSpecies && selectedSpecies !== "all" && availableSpecies.includes(selectedSpecies)) {
+        searchSpecies = [selectedSpecies];
+      } else {
+        const inferred = inferSpecies(rawQuery);
+        searchSpecies = inferred ? [inferred] : availableSpecies;
+      }
+      setStatus(statusEl, `Searching ${searchSpecies.length === 1 ? speciesConfig[searchSpecies[0]].label : "all species"}...`, "info");
+      const resolved = await resolveAcrossSpecies(searchSpecies, rawQuery);
+      if (seq !== searchSeq) return;
+      if (resolved.status === "lookup_error") {
+        geneView = null;
+        renderPanels();
+        setStatus(
+          statusEl,
+          `Lookup incomplete: failed to load index for ${resolved.failedSpecies.join(", ")}. Please retry.`,
+          "error"
+        );
+        return;
+      }
+      const flat = resolved.hits;
+      if (flat.length === 0) {
+        geneView = null;
+        renderPanels();
+        setStatus(statusEl, `No gene found for "${rawQuery}". Try the Trait / keyword tab for phenotype search.`, "warn");
+        return;
+      }
+      if (flat.length === 1) {
+        await openGene(flat[0].sp, flat[0].gid, pushUrl, seq);
+        return;
+      }
+      // Disambiguation list across species / paralogs
+      choiceListEl.innerHTML = "";
+      const loadedSettled = await Promise.allSettled(
+        flat.slice(0, 40).map(async (item) => ({ ...item, rec: await loadGene(item.sp, item.gid) }))
+      );
+      if (seq !== searchSeq) return;
+      loadedSettled.forEach((res) => {
+        if (res.status !== "fulfilled") return;
+        const item = res.value;
+        const spLabel = (speciesConfig[item.sp] || {}).label || item.sp;
+        const phrase = item.rec ? item.rec.p : "";
+        const li = el("li", {}, [
+          el("strong", { text: `[${spLabel}] ` }),
+          makeGeneLink(item.sp, item.gid, item.rec && item.rec.n && item.rec.n !== item.gid ? `${item.rec.n} (${item.gid})` : item.gid),
+          el("span", { class: "maize-synth-mini-pill", text: item.typ }),
+          document.createTextNode(phrase ? ` — ${phrase}` : ""),
+        ]);
+        choiceListEl.append(li);
+      });
+      geneView = "choices";
+      renderPanels();
+      setStatus(statusEl, `Found ${flat.length} matching genes for "${rawQuery}". Choose one below:`, "ready");
+    } catch (err) {
       geneView = null;
       renderPanels();
-      setStatus(statusEl, `No gene found for "${rawQuery}". Try the Trait / keyword tab for phenotype search.`, "warn");
-      return;
+      setStatus(statusEl, `Lookup failed: ${err.message}`, "error");
     }
-    if (flat.length === 1) {
-      await openGene(flat[0].sp, flat[0].gid, pushUrl);
-      return;
-    }
-    // Disambiguation list across species / paralogs
-    choiceListEl.innerHTML = "";
-    const loaded = await Promise.all(
-      flat.slice(0, 40).map(async (item) => ({ ...item, rec: await loadGene(item.sp, item.gid) }))
-    );
-    loaded.forEach((item) => {
-      const spLabel = (speciesConfig[item.sp] || {}).label || item.sp;
-      const phrase = item.rec ? item.rec.p : "";
-      const li = el("li", {}, [
-        el("strong", { text: `[${spLabel}] ` }),
-        makeGeneLink(item.sp, item.gid, item.rec && item.rec.n && item.rec.n !== item.gid ? `${item.rec.n} (${item.gid})` : item.gid),
-        el("span", { class: "maize-synth-mini-pill", text: item.typ }),
-        document.createTextNode(phrase ? ` — ${phrase}` : ""),
-      ]);
-      choiceListEl.append(li);
-    });
-    geneView = "choices";
-    renderPanels();
-    setStatus(statusEl, `Found ${flat.length} matching genes for "${rawQuery}". Choose one below:`, "ready");
   }
 
   // Live Autocomplete
@@ -706,7 +847,10 @@
       if (kw.species.value !== "all") filters.species = kw.species.value;
       if (kw.evidence.value !== "all") filters.evidence = kw.evidence.value;
       const search = await pf.search(q, { filters });
-      const top = await Promise.all(search.results.slice(0, 40).map((r) => r.data()));
+      const requestedTop = search.results.slice(0, 40);
+      const settledTop = await Promise.allSettled(requestedTop.map((r) => r.data()));
+      const top = settledTop.filter((s) => s.status === "fulfilled").map((s) => s.value);
+      const failedFrags = requestedTop.length - top.length;
       kw.list.innerHTML = "";
       top.forEach((d) => {
         const m = d.meta || {};
@@ -722,15 +866,16 @@
         ]);
         if (d.excerpt) {
           const ex = el("div", { class: "maize-synth-kw-excerpt" });
-          ex.innerHTML = d.excerpt;
+          setSafeExcerpt(ex, d.excerpt);
           li.append(ex);
         }
         kw.list.append(li);
       });
-      kw.heading.textContent = `${search.results.length.toLocaleString()} matching genes for "${q}"${search.results.length > 40 ? " (showing top 40)" : ""}`;
+      const fragWarn = failedFrags > 0 ? ` (${failedFrags} result fragment(s) failed to load)` : "";
+      kw.heading.textContent = `${search.results.length.toLocaleString()} matching genes for "${q}"${search.results.length > 40 ? ` (showing ${top.length})` : ""}${fragWarn}`;
       kwShown = true;
       renderPanels();
-      setStatus(kw.status, `Found ${search.results.length.toLocaleString()} genes.`, "ready");
+      setStatus(kw.status, `Found ${search.results.length.toLocaleString()} genes${fragWarn}.`, failedFrags > 0 ? "warn" : "ready");
     } catch (err) {
       setStatus(kw.status, `Search error: ${err.message}`, "error");
     }
@@ -743,9 +888,18 @@
     batch.input.value = await f.text();
   });
 
+  function sanitizeTsvCell(val) {
+    let s = String(val ?? "").replace(/[\t\r\n]+/g, " ");
+    // Neutralize spreadsheet formula triggers on user-echoed or text cells
+    if (/^[=+@]/.test(s) || (/^-/.test(s) && !/^-\d+(?:\.\d+)?$/.test(s))) {
+      s = `'${s}`;
+    }
+    return s;
+  }
+
   function downloadTsv(filename, header, rows) {
     const lines = [header.join("\t")].concat(
-      rows.map((r) => r.map((v) => String(v ?? "").replace(/[\t\r\n]+/g, " ")).join("\t"))
+      rows.map((r) => r.map((v) => sanitizeTsvCell(v)).join("\t"))
     );
     const blob = new Blob([lines.join("\n") + "\n"], { type: "text/tab-separated-values;charset=utf-8" });
     const url = URL.createObjectURL(blob);
@@ -759,108 +913,191 @@
     if (!batchRows.length) return;
     downloadTsv(
       "annotated_genes.tsv",
-      ["query", "species", "gene_id", "preferred_name", "evidence", "function_phrase", "function_sentence", "orthologs"],
+      ["query", "species", "gene_id", "preferred_name", "evidence", "function_phrase", "function_sentence", "orthologs", "release"],
       batchRows
     );
   });
 
   batch.form.addEventListener("submit", async (ev) => {
     ev.preventDefault();
-    await loadMetadata();
-    const rawLines = batch.input.value.split(/\r?\n/).map((s) => s.trim()).filter((s) => s && !s.startsWith("#") && !s.startsWith("track"));
-    if (!rawLines.length) return;
-    const hideTpl = batch.hideTpl.checked;
-    const traitKw = batch.trait.value.trim().toLowerCase();
-    const isBed = rawLines[0].split(/\s+/).length >= 3 && /^\d+$/.test(rawLines[0].split(/\s+/)[1]) && /^\d+$/.test(rawLines[0].split(/\s+/)[2]);
+    const mySeq = ++batchSeq;
+    try {
+      await loadMetadata();
+      if (mySeq !== batchSeq) return;
+      const rawLines = batch.input.value.split(/\r?\n/).map((s) => s.trim()).filter((s) => s && !s.startsWith("#") && !s.startsWith("track") && !s.startsWith("browser"));
+      if (!rawLines.length) return;
+      const hideTpl = batch.hideTpl.checked;
+      const traitKw = batch.trait.value.trim().toLowerCase();
+      const isBed = rawLines[0].split(/\s+/).length >= 3 && /^\d+$/.test(rawLines[0].split(/\s+/)[1]) && /^\d+$/.test(rawLines[0].split(/\s+/)[2]);
 
-    batchRows = [];
-    batch.tbody.innerHTML = "";
-    setStatus(batch.status, isBed ? `Annotating ${rawLines.length} BED intervals...` : `Annotating ${Math.min(rawLines.length, 5000)} genes...`, "info");
+      const localRows = [];
+      batchRows = [];
+      batch.tbody.innerHTML = "";
+      const maxBatch = isBed ? 500 : 5000;
+      const truncatedInput = rawLines.length > maxBatch;
+      setStatus(
+        batch.status,
+        isBed
+          ? `Annotating ${Math.min(rawLines.length, maxBatch)} BED intervals${truncatedInput ? ` (capped from ${rawLines.length}; use CLI for larger files)` : ""}...`
+          : `Annotating ${Math.min(rawLines.length, maxBatch)} genes${truncatedInput ? ` (capped from ${rawLines.length}; use CLI for larger files)` : ""}...`,
+        "info"
+      );
 
-    if (isBed) {
-      const sp = batch.species.value;
-      if (sp === "all") {
-        setStatus(batch.status, "Please choose a species when annotating BED intervals.", "warn");
-        return;
-      }
-      const spMeta = (metadata.species || []).find((s) => s.key === sp);
-      const chromMap = {};
-      (spMeta?.chromosomes || []).forEach((c) => {
-        chromMap[c.name.toLowerCase()] = c.name;
-        chromMap[c.label.toLowerCase()] = c.name;
-        chromMap[c.label.replace(/^Chr0*/i, "")] = c.name;
-      });
-      for (const line of rawLines.slice(0, 500)) {
-        const parts = line.split(/\s+/);
-        const chrKey = parts[0].toLowerCase().replace(/^(chromosome_?|chrom|chr)0*/i, "");
-        const chromName = chromMap[parts[0].toLowerCase()] || chromMap[chrKey];
-        const s0 = Number(parts[1]), s1 = Number(parts[2]);
-        const peak = parts[3] || `${parts[0]}:${s0}-${s1}`;
-        if (!chromName || isNaN(s0) || isNaN(s1)) continue;
-        const rows = await fetchJson(`${dataBase}/${sp}/region/${chromName}.json.gz`);
-        for (const r of rows) {
-          if (r[1] <= s1 && r[2] >= s0) {
-            const tier = r[5] || "inferred";
-            if (hideTpl && templateTiers.has(tier)) continue;
-            batchRows.push([peak, sp, r[0], r[3] || r[0], tier, r[4] || "", "", ""]);
+      let skippedInvalid = 0;
+      let lookupErrors = 0;
+      const relVer = (metadata && metadata.release_version) || "";
+      if (isBed) {
+        const sp = batch.species.value;
+        if (sp === "all") {
+          setStatus(batch.status, "Please choose a species when annotating BED intervals.", "warn");
+          return;
+        }
+        const spMeta = (metadata.species || []).find((s) => s.key === sp);
+        const chromMap = {};
+        (spMeta?.chromosomes || []).forEach((c) => {
+          chromMap[c.name.toLowerCase()] = c.name;
+          chromMap[c.label.toLowerCase()] = c.name;
+          chromMap[c.label.replace(/^Chr0*/i, "")] = c.name;
+        });
+        for (const line of rawLines.slice(0, maxBatch)) {
+          const parts = line.split(/\s+/);
+          const chrKey = parts[0].toLowerCase().replace(/^(chromosome_?|chrom|chr)0*/i, "");
+          const chromName = chromMap[parts[0].toLowerCase()] || chromMap[chrKey];
+          const s0 = Number(parts[1]), s1 = Number(parts[2]);
+          const peak = parts[3] || `${parts[0]}:${s0}-${s1}`;
+          // BED is 0-based half-open [s0, s1) -> 1-based inclusive [s0 + 1, s1]
+          if (!chromName || !Number.isInteger(s0) || !Number.isInteger(s1) || s0 < 0 || s1 <= s0) {
+            skippedInvalid += 1;
+            localRows.push([peak, sp, "", "", "invalid_bed", "Invalid BED interval or chromosome not in region index", "", "", relVer]);
+            continue;
+          }
+          const rows = await fetchJson(`${dataBase}/${sp}/region/${chromName}.json.gz`);
+          let matched = 0;
+          for (const r of rows) {
+            if (r[1] <= s1 && r[2] > s0) {
+              const tier = r[5] || "inferred";
+              if (hideTpl && templateTiers.has(tier)) continue;
+              localRows.push([peak, sp, r[0], r[3] || r[0], tier, r[4] || "", "", "", relVer]);
+              matched += 1;
+            }
+          }
+          if (matched === 0) {
+            localRows.push([peak, sp, "", "", "no_genes", "No indexed genes overlapping interval", "", "", relVer]);
           }
         }
+      } else {
+        const terms = rawLines.slice(0, maxBatch).map((ln) => ln.split(/[\t,]/)[0].trim()).filter(Boolean);
+        const spSel = batch.species.value;
+        // Resolve in parallel chunks of 40
+        for (let i = 0; i < terms.length; i += 40) {
+          if (mySeq !== batchSeq) return;
+          const chunk = terms.slice(i, i + 40);
+          const done = await Promise.all(
+            chunk.map(async (term) => {
+              const targetSpecies = spSel !== "all"
+                ? [spSel]
+                : (inferSpecies(term) ? [inferSpecies(term)] : availableSpecies);
+              const resolved = await resolveAcrossSpecies(targetSpecies, term);
+              if (resolved.status === "lookup_error") {
+                lookupErrors += 1;
+                return [
+                  term,
+                  spSel !== "all" ? spSel : "",
+                  "",
+                  "",
+                  "lookup_error",
+                  `Lookup incomplete (failed loading: ${resolved.failedSpecies.join(", ")}) — retry`,
+                  "",
+                  "",
+                  relVer,
+                ];
+              }
+              const uniqueHits = resolved.hits;
+              if (!uniqueHits.length) {
+                return [term, spSel !== "all" ? spSel : "", "", "", "not_found", "Not found", "", "", relVer];
+              }
+              if (uniqueHits.length > 1) {
+                const distinctSp = new Set(uniqueHits.map((x) => x.sp));
+                const statusTag = distinctSp.size > 1 ? "multi_species" : "ambiguous";
+                const cands = uniqueHits.slice(0, 6).map((x) => `${x.sp}:${x.gid}`).join("; ");
+                return [
+                  term,
+                  distinctSp.size === 1 ? uniqueHits[0].sp : "",
+                  "",
+                  "",
+                  statusTag,
+                  `Ambiguous (${uniqueHits.length} candidates — specify gene ID or species): ${cands}`,
+                  "",
+                  "",
+                  relVer,
+                ];
+              }
+              const { sp, gid } = uniqueHits[0];
+              let rec;
+              try {
+                rec = await loadGene(sp, gid);
+              } catch (_e) {
+                lookupErrors += 1;
+                return [term, sp, gid, "", "lookup_error", `Failed loading gene record for ${gid} — retry`, "", "", relVer];
+              }
+              if (!rec) {
+                lookupErrors += 1;
+                return [term, sp, gid, "", "lookup_error", `Indexed gene record missing from shard for ${gid} — retry`, "", "", relVer];
+              }
+              const orth = rec.o
+                ? Object.entries(rec.o)
+                    .flatMap(([osp, arr]) => arr.slice(0, 1).map((x) => `${osp}:${x[1] || x[0]}`))
+                    .slice(0, 3)
+                    .join("; ")
+                : "";
+              return [term, sp, gid, rec.n || gid, rec.e || "inferred", rec.p || "", rec.s || "", orth, relVer];
+            })
+          );
+          done.forEach((row) => {
+            if (hideTpl && templateTiers.has(row[4])) return;
+            localRows.push(row);
+          });
+        }
       }
-    } else {
-      const terms = rawLines.slice(0, 5000).map((ln) => ln.split(/[\t,]/)[0].trim()).filter(Boolean);
-      const spSel = batch.species.value;
-      // Resolve in parallel chunks of 40
-      for (let i = 0; i < terms.length; i += 40) {
-        const chunk = terms.slice(i, i + 40);
-        const done = await Promise.all(
-          chunk.map(async (term) => {
-            const sp = spSel !== "all" ? spSel : (inferSpecies(term) || availableSpecies[0]);
-            const hits = await resolveNameInSpecies(sp, normalizeQuery(term));
-            if (!hits || !hits.length) return [term, sp, "", "", "not_found", "Not found", "", ""];
-            const gid = hits[0][0];
-            const rec = await loadGene(sp, gid);
-            if (!rec) return [term, sp, gid, gid, "not_found", "", "", ""];
-            const orth = rec.o
-              ? Object.entries(rec.o).flatMap(([osp, arr]) => arr.slice(0, 1).map((x) => `${osp}:${x[1] || x[0]}`)).slice(0, 3).join("; ")
-              : "";
-            return [term, sp, gid, rec.n || gid, rec.e || "inferred", rec.p || "", rec.s || "", orth];
-          })
-        );
-        done.forEach((row) => {
-          if (hideTpl && templateTiers.has(row[4])) return;
-          batchRows.push(row);
+      if (mySeq !== batchSeq) return;
+      batchRows = localRows;
+
+      // Sort trait hits to top when traitKw specified
+      if (traitKw) {
+        batchRows.sort((a, b) => {
+          const am = (`${a[3]} ${a[5]} ${a[6]}`).toLowerCase().includes(traitKw) ? 0 : 1;
+          const bm = (`${b[3]} ${b[5]} ${b[6]}`).toLowerCase().includes(traitKw) ? 0 : 1;
+          return am - bm;
         });
       }
-    }
 
-    // Sort trait hits to top when traitKw specified
-    if (traitKw) {
-      batchRows.sort((a, b) => {
-        const am = (`${a[3]} ${a[5]} ${a[6]}`).toLowerCase().includes(traitKw) ? 0 : 1;
-        const bm = (`${b[3]} ${b[5]} ${b[6]}`).toLowerCase().includes(traitKw) ? 0 : 1;
-        return am - bm;
+      batchRows.slice(0, 500).forEach((row) => {
+        const [q, sp, gid, nm, tier, phrase, , orth] = row;
+        const evInfo = evidenceMeta[tier] || { label: tier, cls: "tier-tpl" };
+        const isHit = traitKw && (`${nm} ${phrase}`).toLowerCase().includes(traitKw);
+        const tr = el("tr", { class: isHit ? "maize-synth-trait-hit" : "" }, [
+          el("td", { text: q }),
+          el("td", { text: (speciesConfig[sp] || {}).label || sp }),
+          el("td", {}, [gid ? makeGeneLink(sp, gid, gid) : document.createTextNode("—")]),
+          el("td", { text: nm }),
+          el("td", {}, [el("span", { class: `maize-synth-badge ${evInfo.cls}`, text: evInfo.label })]),
+          el("td", { text: phrase }),
+          el("td", { text: orth }),
+        ]);
+        batch.tbody.append(tr);
       });
+      const capNote = truncatedInput ? ` · input capped at ${maxBatch.toLocaleString()} of ${rawLines.length.toLocaleString()}` : "";
+      const invNote = skippedInvalid ? ` · ${skippedInvalid} invalid BED row(s)` : "";
+      const errNote = lookupErrors ? ` · ${lookupErrors} lookup error(s) — retry` : "";
+      batch.heading.textContent = `Annotated ${batchRows.length.toLocaleString()} rows${batchRows.length > 500 ? " (showing first 500; Download TSV has all)" : ""}${capNote}${errNote}`;
+      batchShown = true;
+      renderPanels();
+      setStatus(batch.status, `Done: ${batchRows.length.toLocaleString()} rows ready${capNote}${invNote}${errNote}.`, truncatedInput || skippedInvalid || lookupErrors ? "warn" : "ready");
+    } catch (err) {
+      batchShown = false;
+      renderPanels();
+      setStatus(batch.status, `Batch annotation failed: ${err.message}`, "error");
     }
-
-    batchRows.slice(0, 500).forEach((row) => {
-      const [q, sp, gid, nm, tier, phrase, , orth] = row;
-      const evInfo = evidenceMeta[tier] || { label: tier, cls: "tier-tpl" };
-      const isHit = traitKw && (`${nm} ${phrase}`).toLowerCase().includes(traitKw);
-      const tr = el("tr", { class: isHit ? "maize-synth-trait-hit" : "" }, [
-        el("td", { text: q }),
-        el("td", { text: (speciesConfig[sp] || {}).label || sp }),
-        el("td", {}, [gid ? makeGeneLink(sp, gid, gid) : document.createTextNode("—")]),
-        el("td", { text: nm }),
-        el("td", {}, [el("span", { class: `maize-synth-badge ${evInfo.cls}`, text: evInfo.label })]),
-        el("td", { text: phrase }),
-        el("td", { text: orth }),
-      ]);
-      batch.tbody.append(tr);
-    });
-    batch.heading.textContent = `Annotated ${batchRows.length.toLocaleString()} genes${batchRows.length > 500 ? " (showing first 500; Download TSV has all)" : ""}`;
-    batchShown = true;
-    renderPanels();
-    setStatus(batch.status, `Done: ${batchRows.length.toLocaleString()} rows ready.`, "ready");
   });
 
   // Tab 4: Region Search
@@ -872,75 +1109,128 @@
     (spMeta?.chromosomes || []).forEach((c) => {
       region.chr.append(el("option", { value: c.name, text: `${c.label} (${(c.max_end / 1e6).toFixed(1)} Mb)` }));
     });
-    region.assembly.textContent = spMeta ? `Assembly: ${spMeta.assembly}` : "";
+    const unplaced = spMeta?.genes_without_chromosome_position || 0;
+    const covNote = unplaced > 0 ? ` · ${unplaced.toLocaleString()} unplaced/organellar/unpositioned models excluded from region search` : "";
+    region.assembly.textContent = spMeta ? `Assembly: ${spMeta.assembly}${covNote}` : "";
   }
   region.species.addEventListener("change", populateChromosomes);
 
   region.download.addEventListener("click", (ev) => {
     ev.preventDefault();
     if (!regionRows.length) return;
-    downloadTsv("region_genes.tsv", ["gene_id", "start", "end", "preferred_name", "evidence", "function_phrase"], regionRows);
+    downloadTsv("region_genes.tsv", ["species", "chromosome", "gene_id", "start", "end", "preferred_name", "evidence", "function_phrase", "release"], regionRows);
   });
 
   region.form.addEventListener("submit", async (ev) => {
     ev.preventDefault();
-    const sp = region.species.value;
-    const chr = region.chr.value;
-    const s0 = Number(region.start.value.replace(/,/g, ""));
-    const s1 = Number(region.end.value.replace(/,/g, ""));
-    if (!chr || isNaN(s0) || isNaN(s1)) {
-      setStatus(region.status, "Enter valid numeric start and end coordinates.", "warn");
-      return;
-    }
-    const lo = Math.min(s0, s1), hi = Math.max(s0, s1);
-    setStatus(region.status, `Loading ${chr}...`, "info");
-    const rows = await fetchJson(`${dataBase}/${sp}/region/${chr}.json.gz`);
-    const traitKw = region.trait.value.trim().toLowerCase();
-    const hideTpl = region.hideTpl.checked;
-    regionRows = [];
-    region.list.innerHTML = "";
-    for (const r of rows) {
-      if (r[1] <= hi && r[2] >= lo) {
-        const tier = r[5] || "inferred";
-        if (hideTpl && templateTiers.has(tier)) continue;
-        regionRows.push([r[0], r[1], r[2], r[3] || r[0], tier, r[4] || ""]);
+    try {
+      const sp = region.species.value;
+      const chr = region.chr.value;
+      const rawStart = region.start.value.replace(/,/g, "").trim();
+      const rawEnd = region.end.value.replace(/,/g, "").trim();
+      if (!chr || !/^\d+$/.test(rawStart) || !/^\d+$/.test(rawEnd)) {
+        setStatus(region.status, "Enter valid non-negative integer start and end coordinates.", "warn");
+        return;
       }
+      const s0 = Number(rawStart), s1 = Number(rawEnd);
+      if (!Number.isSafeInteger(s0) || !Number.isSafeInteger(s1) || s0 < 1 || s1 < 1) {
+        setStatus(region.status, "Enter valid 1-based positive integer start and end coordinates.", "warn");
+        return;
+      }
+      const lo = Math.min(s0, s1), hi = Math.max(s0, s1);
+      setStatus(region.status, `Loading ${chr}...`, "info");
+      const rows = await fetchJson(`${dataBase}/${sp}/region/${chr}.json.gz`);
+      const traitKw = region.trait.value.trim().toLowerCase();
+      const hideTpl = region.hideTpl.checked;
+      const relVer = (metadata && metadata.release_version) || "";
+      regionRows = [];
+      region.list.innerHTML = "";
+      for (const r of rows) {
+        if (r[1] <= hi && r[2] >= lo) {
+          const tier = r[5] || "inferred";
+          if (hideTpl && templateTiers.has(tier)) continue;
+          regionRows.push([sp, chr, r[0], r[1], r[2], r[3] || r[0], tier, r[4] || "", relVer]);
+        }
+      }
+      regionRows.slice(0, MAX_REGION_ROWS).forEach(([, , gid, st, en, nm, tier, ph]) => {
+        const hit = traitKw && (`${nm} ${ph}`).toLowerCase().includes(traitKw);
+        const evInfo = evidenceMeta[tier] || evidenceMeta.inferred;
+        const li = el("li", { class: hit ? "maize-synth-trait-hit" : "" }, [
+          makeGeneLink(sp, gid, nm !== gid ? `${nm} (${gid})` : gid),
+          el("span", { class: `maize-synth-mini-pill ${evInfo.cls}`, text: evInfo.label }),
+          el("span", { class: "maize-synth-region-pos", text: ` ${Number(st).toLocaleString()}–${Number(en).toLocaleString()}` }),
+          document.createTextNode(ph ? ` — ${ph}` : ""),
+        ]);
+        region.list.append(li);
+      });
+      const truncNote = regionRows.length > MAX_REGION_ROWS ? ` (showing first ${MAX_REGION_ROWS.toLocaleString()}; Download TSV has all)` : "";
+      region.heading.textContent = `${regionRows.length.toLocaleString()} genes in ${speciesConfig[sp].label} ${chr}:${lo.toLocaleString()}–${hi.toLocaleString()}${truncNote}`;
+      regionShown = true;
+      renderPanels();
+      setStatus(region.status, `Found ${regionRows.length.toLocaleString()} genes${truncNote}.`, "ready");
+    } catch (err) {
+      regionShown = false;
+      renderPanels();
+      setStatus(region.status, `Region search failed: ${err.message}`, "error");
     }
-    regionRows.slice(0, MAX_REGION_ROWS).forEach(([gid, st, en, nm, tier, ph]) => {
-      const hit = traitKw && (`${nm} ${ph}`).toLowerCase().includes(traitKw);
-      const evInfo = evidenceMeta[tier] || evidenceMeta.inferred;
-      const li = el("li", { class: hit ? "maize-synth-trait-hit" : "" }, [
-        makeGeneLink(sp, gid, nm !== gid ? `${nm} (${gid})` : gid),
-        el("span", { class: `maize-synth-mini-pill ${evInfo.cls}`, text: evInfo.label }),
-        el("span", { class: "maize-synth-region-pos", text: ` ${Number(st).toLocaleString()}–${Number(en).toLocaleString()}` }),
-        document.createTextNode(ph ? ` — ${ph}` : ""),
-      ]);
-      region.list.append(li);
-    });
-    region.heading.textContent = `${regionRows.length.toLocaleString()} genes in ${speciesConfig[sp].label} ${chr}:${lo.toLocaleString()}–${hi.toLocaleString()}`;
-    regionShown = true;
-    renderPanels();
-    setStatus(region.status, `Found ${regionRows.length.toLocaleString()} genes.`, "ready");
   });
 
-  // Tab bindings & Share button
-  Object.entries(tabs).forEach(([key, t]) => {
+  // Tab bindings (click + WAI-ARIA keyboard ArrowLeft/ArrowRight/Home/End) & Share button
+  const tabKeys = Object.keys(tabs);
+  tabKeys.forEach((key, idx) => {
+    const t = tabs[key];
     t.tab.addEventListener("click", () => {
       setTab(key, false);
       if (key === "region" && !region.chr.options.length) populateChromosomes();
     });
+    t.tab.addEventListener("keydown", (ev) => {
+      let nextIdx = -1;
+      if (ev.key === "ArrowRight") nextIdx = (idx + 1) % tabKeys.length;
+      else if (ev.key === "ArrowLeft") nextIdx = (idx - 1 + tabKeys.length) % tabKeys.length;
+      else if (ev.key === "Home") nextIdx = 0;
+      else if (ev.key === "End") nextIdx = tabKeys.length - 1;
+      if (nextIdx >= 0) {
+        ev.preventDefault();
+        const nextKey = tabKeys[nextIdx];
+        setTab(nextKey, true);
+        if (nextKey === "region" && !region.chr.options.length) populateChromosomes();
+      }
+    });
   });
 
-  shareEl.addEventListener("click", (ev) => {
+  shareEl.addEventListener("click", async (ev) => {
     ev.preventDefault();
-    navigator.clipboard?.writeText(shareEl.href);
-    shareEl.textContent = "Copied!";
-    setTimeout(() => { shareEl.textContent = "Copy link"; }, 1200);
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(shareEl.href);
+        shareEl.textContent = "Copied!";
+        setTimeout(() => { shareEl.textContent = "Copy link"; }, 1200);
+      } else {
+        window.prompt("Copy link:", shareEl.href);
+      }
+    } catch (_e) {
+      window.prompt("Copy link:", shareEl.href);
+    }
   });
 
   form.addEventListener("submit", (ev) => {
     ev.preventDefault();
     runGeneSearch(queryInput.value, speciesSelect.value, true);
+  });
+
+  window.addEventListener("popstate", () => {
+    const params = new URLSearchParams(window.location.search);
+    const q = params.get("q");
+    const sp = params.get("species") || "all";
+    if (q) {
+      setTab("gene", false);
+      speciesSelect.value = speciesConfig[sp] ? sp : "all";
+      queryInput.value = q;
+      runGeneSearch(q, sp, false);
+    } else {
+      geneView = null;
+      renderPanels();
+    }
   });
 
   // Initial bootstrap from URL params

@@ -13,24 +13,18 @@ This repository hosts the Schnable Lab group website built with Jekyll. Content 
 - Doctor the site when debugging links or configuration: `bundle exec jekyll doctor`
 - Publications QA: `python scripts/review_lab_authors.py > docs/lab_authors_review.txt`
 
-## Gene function summaries tool data
-The `/tools/gene-function-summaries/` page is a static browser tool. Its data (gzipped JSON) are **not** in this
-repository: they live in [jschnable/gene-function-data](https://github.com/jschnable/gene-function-data), a GitHub
-Pages project site served on the same domain at `https://schnablelab.org/gene-function-data/`. That repository keeps
-a single commit, replaced on each publish, so data updates never grow this repository's history. Do not commit
-generated data here and do not edit the data files by hand.
+## PlantPheno (Gene Function Summaries) tool data
+The `/tools/gene-function-summaries/` page is a static browser tool backed by immutable versioned releases on Cloudflare R2 (`https://data.schnablelab.org/<version>/` + atomic `https://data.schnablelab.org/latest.json`). Its generated data shards are **not** stored in this repository. Do not commit generated data here and do not edit the data files by hand.
 
-Update, assuming sibling checkouts `GeneAnnotation_v2/` and `gene-function-data/` under `/Users/jschnable/Projects/`:
+To rebuild and publish a unified 6-species pure-CC0 release from the sibling `GeneAnnotation_v2/` repository:
 
 ```bash
-python3 scripts/generate_gene_function_summaries.py   # read-only on the GeneAnnotation_v2 database
-scripts/publish_gene_function_data.sh                 # force-pushes one fresh commit to gene-function-data
+cd /Users/jschnable/Projects/GeneAnnotation_v2
+.venv/bin/python scripts/build_full_release.py --version v4.0
+.venv/bin/python scripts/publish_release_r2.py --release-dir exports/releases/v4.0 --version v4.0 --apply
 ```
 
-The generator reads the live `GeneAnnotation_v2` SQLite database (active summaries, names, key papers, Dias et al.
-2025 syntenic orthologs) and `data/processed/paper_authors/key_paper_authors.tsv` there; it documents the file
-layout in its docstring. After publishing, spot-check the tool with, for example, `tb1`, `Zm00001eb054440`,
-`Sobic.001G000100`, `Os03g0215400` and a region search.
+(`scripts/generate_gene_function_summaries.py` is invoked automatically by `build_full_release.py`; the legacy GitHub Pages script `scripts/publish_gene_function_data.sh` is retired and guarded by `--legacy-github-pages`.) After publishing, spot-check the tool with `tb1`, `Zm00001eb054440`, `Sobic.001G000100`, `Os03g0215400`, `AT1G65480`, `Cre02.g120150`, and a region search.
 
 ## Publications data
 - `docs/publications-reference.md` is the best starting point for the current publication storage, schema, and rendering flow.
@@ -45,7 +39,7 @@ layout in its docstring. After publishing, spot-check the tool with, for example
 ## Scripts
 - `scripts/review_lab_authors.py` audits alias coverage and unmatched authors; commit the refreshed `docs/lab_authors_review.txt` alongside publication edits.
 - `scripts/build_lab_authors.py` bootstraps `lab_authors.yml` from `_data/people.yml`, `_data/alumni.yml`, and `peoplepages/`; run it when rosters change significantly, then reconcile aliases by hand.
-- `scripts/generate_gene_function_summaries.py` rebuilds the data for `/tools/gene-function-summaries/` from the GeneAnnotation v2 database into the `gene-function-data` checkout; `scripts/publish_gene_function_data.sh` publishes it.
+- `scripts/generate_gene_function_summaries.py` rebuilds the web shards and Pagefind records for `/tools/gene-function-summaries/` from the GeneAnnotation v2 database (invoked by `GeneAnnotation_v2/scripts/build_full_release.py` and published to R2 via `GeneAnnotation_v2/scripts/publish_release_r2.py`).
 - `scripts/migrate_publications.py` was used for the initial markdown→YAML migration and serves as a reference for future bulk conversions.
 
 ## Contributing

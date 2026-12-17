@@ -588,9 +588,17 @@ nav:not(.research-nav) {
 
 .maize-synth-tabs {
   display: flex;
+  flex-wrap: wrap;
   gap: 4px;
   margin: -6px 0 18px;
   border-bottom: 1px solid #dfddd7;
+
+  @media (max-width: 640px) {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    border-bottom: 0;
+    gap: 6px;
+  }
 }
 
 .maize-synth-tab {
@@ -609,10 +617,23 @@ nav:not(.research-nav) {
     color: $primary;
   }
 
+  &:focus-visible {
+    outline: 2px solid $primary;
+    outline-offset: 2px;
+  }
+
   &[aria-selected="true"] {
     border-color: #dfddd7;
     background: #fff;
     color: $primary;
+  }
+
+  @media (max-width: 640px) {
+    border: 1px solid #dfddd7;
+    border-radius: 6px;
+    margin-bottom: 0;
+    padding: 8px 10px;
+    text-align: center;
   }
 }
 
@@ -834,6 +855,7 @@ nav:not(.research-nav) {
 }
 
 .maize-synth-file-label {
+  position: relative;
   display: inline-block !important;
   margin: 0 !important;
   border: 1px solid #cfcac2;
@@ -844,7 +866,22 @@ nav:not(.research-nav) {
   cursor: pointer;
   background: #fff;
 
-  input[type="file"] { display: none; }
+  &:focus-within {
+    outline: 2px solid $primary;
+    outline-offset: 2px;
+  }
+
+  input[type="file"] {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
 }
 
 .maize-synth-checkbox {
