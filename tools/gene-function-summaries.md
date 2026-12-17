@@ -4,7 +4,7 @@ title: "PlantPheno — Gene Function Summaries"
 permalink: /tools/gene-function-summaries/
 ---
 
-<p>Literature-first gene function and phenotype summaries across <strong>maize, rice, sorghum, Setaria, Arabidopsis, and Chlamydomonas</strong>.</p>
+<p>Summaries of gene phenotype and function informed by more than 100,000 plant genetics papers.</p>
 <noscript><p>Interactive lookup requires JavaScript. Download the unified <a href="https://data.schnablelab.org/v4.0/plant_gene_functions.sqlite.gz">SQLite database</a> or <a href="https://data.schnablelab.org/v4.0/parquet/genes.parquet">Parquet dataset</a> directly for offline access.</p></noscript>
 
 <div class="maize-synth-tool" data-baseurl="{{ site.baseurl }}" data-dataurl="https://data.schnablelab.org" data-issue-repo="https://github.com/jschnable/gene-function-data">
