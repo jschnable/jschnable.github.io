@@ -113,7 +113,6 @@
 
   const fields = {
     geneTitle: $("maize-synth-gene-title"),
-    badges: $("maize-synth-badges"),
     geneMeta: $("maize-synth-gene-meta"),
     modelNotes: $("maize-synth-model-notes"),
     phrase: $("maize-synth-phrase"),
@@ -481,6 +480,25 @@
     return a;
   }
 
+  function formatJournalName(raw) {
+    let s = String(raw || "").trim();
+    if (!s) return "";
+    if (/^Proceedings of the National Academy of Sciences of the United States of America$/i.test(s)) return "PNAS";
+    if (/^TAG\.\s*Theoretical and applied genetics\b/i.test(s)) return "Theoretical and Applied Genetics";
+    if (/^Philosophical transactions of the Royal Society of London\.\s*Series B\b/i.test(s)) return "Phil. Trans. R. Soc. B";
+    if (/^Sheng wu gong cheng xue bao\s*=\s*Chinese journal of biotechnology$/i.test(s)) return "Chinese Journal of Biotechnology";
+    // Drop PubMed bilingual alias ("= ..."), verbose subtitle (" : ..."), and city/year parentheticals
+    s = s.replace(/\s+=\s+.*$/, "");
+    s = s.replace(/\s+:\s+.*$/, "");
+    s = s.replace(/^Euphytica:\s*.*$/i, "Euphytica");
+    s = s.replace(/\s+\([^)]*(?:Germany|Netherlands|England|Japan|China|Switzerland|Essex|Hoboken|London|New York|Basel|Berlin|Tokyo|\b\d{4}\b)[^)]*\)\s*$/i, "");
+    return s.trim();
+  }
+
+  function cleanDoi(raw) {
+    return String(raw || "").trim().replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, "").replace(/^doi:\s*/i, "");
+  }
+
   async function openGene(species, geneId, pushUrl, expectedSeq) {
     const seq = expectedSeq || ++searchSeq;
     setStatus(statusEl, `Loading ${geneId}...`, "info");
@@ -497,27 +515,28 @@
     const name = rec.n && rec.n !== geneId ? `${rec.n} (${geneId})` : geneId;
     fields.geneTitle.textContent = name;
 
-    // Badges
-    fields.badges.innerHTML = "";
-    const ev = evidenceMeta[rec.e] || evidenceMeta.inferred;
-    let evLabel = ev.label;
-    if (rec.e === "lit" && rec.np) evLabel += ` · ${rec.np} primary ${rec.np === 1 ? "paper" : "papers"}`;
-    else if (rec.e === "bg_lit" && rec.nt) evLabel += ` · ${rec.nt} ${rec.nt === 1 ? "paper" : "papers"}`;
-    fields.badges.append(el("span", { class: `maize-synth-badge ${ev.cls}`, title: ev.desc, text: evLabel }));
-    fields.badges.append(el("span", { class: "maize-synth-badge tier-sp", text: spInfo.label }));
-
-    // Meta line (location + external DB)
+    // Quiet single-line metadata under gene title (no bright badges)
     fields.geneMeta.innerHTML = "";
-    const parts = [];
+    const metaNodes = [document.createTextNode(spInfo.label)];
     if (rec.l) {
       const [chr, s, e, st] = rec.l;
-      parts.push(document.createTextNode(`${chr}:${Number(s).toLocaleString()}–${Number(e).toLocaleString()}${st ? ` (${st})` : ""}`));
+      metaNodes.push(document.createTextNode(`${chr}:${Number(s).toLocaleString()}–${Number(e).toLocaleString()}${st ? ` (${st})` : ""}`));
     }
+    let evText = "";
+    if (rec.e === "lit" && rec.np) evText = `${rec.np} primary ${rec.np === 1 ? "paper" : "papers"}`;
+    else if (rec.e === "bg_lit" && rec.nt) evText = `${rec.nt} background ${rec.nt === 1 ? "paper" : "papers"}`;
+    else if (rec.e === "supp") evText = "High-throughput / supplement evidence";
+    else if (rec.e === "ortho") evText = "Inferred from orthologs";
+    else if (rec.e === "inferred") evText = "Inferred from domains & expression";
+    else if (evidenceMeta[rec.e]) evText = evidenceMeta[rec.e].label;
+    if (evText) metaNodes.push(document.createTextNode(evText));
     if (spInfo.url) {
-      if (parts.length) parts.push(document.createTextNode(" · "));
-      parts.push(el("a", { href: spInfo.url(geneId), target: "_blank", rel: "noopener", text: `View on ${spInfo.database}` }));
+      metaNodes.push(el("a", { href: spInfo.url(geneId), target: "_blank", rel: "noopener", text: `View on ${spInfo.database}` }));
     }
-    parts.forEach((p) => fields.geneMeta.append(p));
+    metaNodes.forEach((node, idx) => {
+      if (idx > 0) fields.geneMeta.append(document.createTextNode(" · "));
+      fields.geneMeta.append(node);
+    });
 
     // Share & Flag issue links (default Copy link pins the resolved release for reproducibility)
     const href = geneHref(species, geneId, false);
@@ -594,18 +613,26 @@
       fields.orthologsSection.hidden = true;
     }
 
-    // Key papers (linked title + authors/year/journal + one-sentence summary; no category pills, PMID duplicate, or BibTeX)
+    // Key papers (linked title, clean journal name + plain-text doi, body-font summary)
     fields.papers.innerHTML = "";
     if (rec.k && rec.k.length) {
       rec.k.forEach((p) => {
         const [authors, year, title, journal, doi, pmid, , reason] = p;
-        const linkHref = doi ? `https://doi.org/${doi}` : (pmid ? `https://pubmed.ncbi.nlm.nih.gov/${pmid}/` : "");
+        const doiVal = cleanDoi(doi);
+        const linkHref = doiVal ? `https://doi.org/${doiVal}` : (pmid ? `https://pubmed.ncbi.nlm.nih.gov/${pmid}/` : "");
         const titleEl = linkHref
           ? el("a", { class: "maize-synth-paper-title", href: linkHref, target: "_blank", rel: "noopener", text: title || "Untitled" })
           : el("span", { class: "maize-synth-paper-title", text: title || "Untitled" });
+        const journalShort = formatJournalName(journal);
+        const citeParts = [
+          authors || "",
+          year ? `(${year})` : "",
+          journalShort || "",
+        ].filter(Boolean).join(" ");
+        const citeText = citeParts + (doiVal ? `${citeParts ? " · " : ""}doi: ${doiVal}` : "");
         const li = el("li", {}, [
           titleEl,
-          document.createTextNode(`. ${authors ? authors + " " : ""}${year ? `(${year}) ` : ""}${journal || ""}`),
+          citeText ? el("span", { class: "maize-synth-paper-cite", text: `. ${citeText}` }) : null,
           reason ? el("span", { class: "maize-synth-paper-reason", text: reason }) : null,
         ]);
         fields.papers.append(li);

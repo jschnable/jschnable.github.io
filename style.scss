@@ -559,11 +559,14 @@ nav:not(.research-nav) {
   font-weight: 600;
 }
 
+.maize-synth-paper-cite {
+  color: $gray;
+  font-size: 0.92rem;
+}
+
 .maize-synth-paper-reason {
   display: block;
-  margin-top: 2px;
-  color: $gray;
-  font-size: 0.88rem;
+  margin-top: 3px;
 }
 
 .maize-synth-orthologs {

@@ -199,7 +199,6 @@ Search by gene ID or symbol, keyword/trait, batch gene list (or GWAS BED file), 
     <div class="maize-synth-result__header">
       <div>
         <h2 id="maize-synth-gene-title"></h2>
-        <div id="maize-synth-badges" class="maize-synth-badges"></div>
         <p id="maize-synth-gene-meta" class="maize-synth-gene-meta"></p>
       </div>
       <div class="maize-synth-actions">
