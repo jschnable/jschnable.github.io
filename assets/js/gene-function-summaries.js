@@ -62,6 +62,15 @@
   };
 
   const speciesOrder = ["maize", "rice", "sorghum", "setaria", "arabidopsis", "chlamydomonas"];
+  // Closest-to-most-distant evolutionary order for listing cross-species orthologs
+  const orthologSpeciesOrder = {
+    sorghum: ["maize", "setaria", "rice", "arabidopsis", "chlamydomonas"],
+    maize: ["sorghum", "setaria", "rice", "arabidopsis", "chlamydomonas"],
+    setaria: ["maize", "sorghum", "rice", "arabidopsis", "chlamydomonas"],
+    rice: ["maize", "sorghum", "setaria", "arabidopsis", "chlamydomonas"],
+    arabidopsis: ["maize", "sorghum", "setaria", "rice", "chlamydomonas"],
+    chlamydomonas: ["arabidopsis", "maize", "sorghum", "setaria", "rice"],
+  };
   const idPatterns = [
     [/^(?:Zm00001[a-z]{1,2}\d+|GRMZM\d+G\d+|AC\d+\.\d+_FG\d+)/i, "maize"],
     [/^(?:Os\d{2}g\d{7}|LOC_Os\d{2}g\d{5})/i, "rice"],
@@ -81,7 +90,6 @@
     te: { label: "Transposable element", cls: "tier-tpl", desc: "Annotated as a transposable element; standard summary" },
     npc: { label: "Non-protein-coding", cls: "tier-tpl", desc: "Non-protein-coding gene without assembled functional evidence" },
   };
-  const orthoTierLabels = { s: "Syntenic", p: "Phylogenetic", r: "RBH", c: "Comparative" };
   const templateTiers = new Set(["none", "te", "npc"]);
   const MAX_REGION_ROWS = 2000;
   const MAX_CACHE_ENTRIES = 80;
@@ -111,9 +119,6 @@
     phrase: $("maize-synth-phrase"),
     sentence: $("maize-synth-sentence"),
     abstract: $("maize-synth-abstract"),
-    exprSection: $("maize-synth-expr-section"),
-    exprBars: $("maize-synth-expr-bars"),
-    exprTags: $("maize-synth-expr-tags"),
     orthologsSection: $("maize-synth-orthologs-section"),
     orthologs: $("maize-synth-orthologs"),
     papersSection: $("maize-synth-papers-section"),
@@ -476,12 +481,6 @@
     return a;
   }
 
-  function paperBibtex(p) {
-    const [authors, year, title, journal, doi, pmid] = p;
-    const key = ((authors || "ref").split(/\s+/)[0].replace(/[^A-Za-z]/g, "") || "ref") + (year || "");
-    return `@article{${key},\n  author = {${authors || "Unknown"}},\n  title = {${title || ""}},\n  journal = {${journal || ""}},\n  year = {${year || ""}}${doi ? `,\n  doi = {${doi}}` : ""}${pmid ? `,\n  pmid = {${pmid}}` : ""}\n}`;
-  }
-
   async function openGene(species, geneId, pushUrl, expectedSeq) {
     const seq = expectedSeq || ++searchSeq;
     setStatus(statusEl, `Loading ${geneId}...`, "info");
@@ -530,110 +529,57 @@
     );
     flagEl.href = `${issueRepo}/issues/new?title=${issueTitle}&body=${issueBody}`;
 
-    // Reference gene model notes (split models, reference-accession LoF alleles)
+    fields.phrase.textContent = rec.p || "No statement available.";
+    fields.sentence.textContent = rec.s || "No statement available.";
+    fields.abstract.textContent = rec.a || "No statement available.";
+
+    // Quiet reference gene model note under the summary
     if (fields.modelNotes) {
       fields.modelNotes.innerHTML = "";
       if (rec.m && rec.m.length) {
-        const refAcc = rec.m[0][1] || "";
-        const title = refAcc ? `Reference gene model note (${refAcc})` : "Reference gene model note";
-        fields.modelNotes.append(el("div", { class: "maize-synth-model-notes__title", text: title }));
-        const ul = el("ul", { class: "maize-synth-model-notes__list" });
-        const noteLabels = {
-          split_gene_model: "Split gene model",
-          reference_lof_allele: "Reference LoF allele",
-          annotation_artifact: "Model annotation note",
-        };
-        rec.m.forEach(([ntype, , partnerId, summaryText]) => {
-          const children = [
-            el("span", { class: "maize-synth-mini-pill pill-model-note", text: noteLabels[ntype] || ntype.replace(/_/g, " ") }),
-            document.createTextNode(" "),
-          ];
-          if (partnerId && summaryText && summaryText.includes(partnerId)) {
-            const chunks = summaryText.split(partnerId);
-            chunks.forEach((chunk, idx) => {
-              if (chunk) children.push(document.createTextNode(chunk));
-              if (idx < chunks.length - 1) {
-                children.push(makeGeneLink(species, partnerId, partnerId));
-              }
-            });
+        const spLower = (spInfo.label || species).toLowerCase();
+        const hasLof = rec.m.some(([ntype]) => ntype === "reference_lof_allele");
+        const splitEntry = rec.m.find(([ntype]) => ntype === "split_gene_model");
+        if (hasLof) {
+          fields.modelNotes.textContent = `Note: the ${spLower} reference genome carries a loss of function allele for this gene.`;
+        } else if (splitEntry) {
+          const partnerId = splitEntry[2] || "";
+          fields.modelNotes.append(document.createTextNode(`Note: in the ${spLower} reference genome, this gene is split across two adjacent models`));
+          if (partnerId) {
+            fields.modelNotes.append(document.createTextNode(" (partner: "), makeGeneLink(species, partnerId, partnerId), document.createTextNode(")."));
           } else {
-            children.push(document.createTextNode(summaryText || ""));
+            fields.modelNotes.append(document.createTextNode("."));
           }
-          ul.append(el("li", {}, children));
-        });
-        fields.modelNotes.append(ul);
+        } else {
+          fields.modelNotes.textContent = `Note: ${rec.m[0][3] || ""}`;
+        }
         fields.modelNotes.hidden = false;
       } else {
         fields.modelNotes.hidden = true;
       }
     }
 
-    fields.phrase.textContent = rec.p || "No statement available.";
-    fields.sentence.textContent = rec.s || "No statement available.";
-    fields.abstract.textContent = rec.a || "No statement available.";
-
-    // Expression highlights (bulk TPM, diurnal peak, enriched cell types)
-    fields.exprBars.innerHTML = "";
-    fields.exprTags.innerHTML = "";
-    if (rec.x && ((rec.x.t && rec.x.t.length) || rec.x.d || (rec.x.c && rec.x.c.length))) {
-      const tissues = rec.x.t || [];
-      const maxTpm = Math.max(...tissues.map((t) => t[1]), 1);
-      tissues.forEach(([tissue, tpm]) => {
-        const pct = Math.max(4, Math.round((tpm / maxTpm) * 100));
-        fields.exprBars.append(
-          el("div", { class: "maize-synth-expr-row" }, [
-            el("span", { class: "maize-synth-expr-label", text: tissue }),
-            el("div", { class: "maize-synth-expr-track" }, [
-              el("div", { class: "maize-synth-expr-fill", style: `width:${pct}%` }),
-            ]),
-            el("span", { class: "maize-synth-expr-val", text: `${tpm} TPM` }),
-          ])
-        );
-      });
-      if (rec.x.d) fields.exprTags.append(el("span", { class: "maize-synth-chip chip-diurnal", text: `Diurnal: peaks ${rec.x.d}` }));
-      (rec.x.c || []).forEach((ct) => fields.exprTags.append(el("span", { class: "maize-synth-chip chip-cell", text: ct })));
-      fields.exprSection.hidden = false;
-    } else {
-      fields.exprSection.hidden = true;
-    }
-
-    // Cross-species orthologs (all 6 species, characterized first with evidence pills)
+    // Cross-species orthologs ordered closest-related to most distantly related
     fields.orthologs.innerHTML = "";
     if (rec.o && Object.keys(rec.o).length) {
-      const flatOrthos = [];
-      speciesOrder.forEach((spKey) => {
+      const targetOrder = orthologSpeciesOrder[species] || speciesOrder.filter((s) => s !== species);
+      targetOrder.forEach((spKey) => {
         const list = rec.o[spKey];
         if (!list || !list.length) return;
-        list.forEach((entry) => flatOrthos.push([spKey, ...entry]));
-      });
-      // Characterized orthologs first across species, then canonical species order
-      flatOrthos.sort((a, b) => {
-        const aPri = a[5] || 0, bPri = b[5] || 0;
-        const aSup = a[6] || 0, bSup = b[6] || 0;
-        const aRank = aPri > 0 ? 0 : (aSup > 0 ? 1 : 2);
-        const bRank = bPri > 0 ? 0 : (bSup > 0 ? 1 : 2);
-        if (aRank !== bRank) return aRank - bRank;
-        if (bPri !== aPri) return bPri - aPri;
-        return speciesOrder.indexOf(a[0]) - speciesOrder.indexOf(b[0]);
-      });
-      flatOrthos.forEach(([spKey, ogid, oname, ophrase, otier, onPri, onSupp]) => {
         const label = (speciesConfig[spKey] || {}).label || spKey;
-        const evPill = onPri > 0
-          ? el("span", { class: "maize-synth-mini-pill pill-olit", text: `Direct lit · ${onPri} ${onPri === 1 ? "paper" : "papers"}` })
-          : (onSupp > 0 ? el("span", { class: "maize-synth-mini-pill pill-supp-inline", text: "Supplement" }) : null);
-        const li = el("li", {}, [
-          el("strong", { text: `${label}: ` }),
-          makeGeneLink(spKey, ogid, oname && oname !== ogid ? `${oname} (${ogid})` : ogid),
-          otier ? document.createTextNode(" ") : null,
-          otier ? el("span", { class: "maize-synth-mini-pill", text: orthoTierLabels[otier] || otier }) : null,
-          evPill ? document.createTextNode(" ") : null,
-          evPill,
-          document.createTextNode(ophrase ? ` — ${ophrase}` : ""),
-        ]);
-        fields.orthologs.append(li);
+        list.forEach(([ogid, oname, ophrase, , onPri]) => {
+          const paperSuffix = onPri > 0 ? ` (${onPri} ${onPri === 1 ? "paper" : "papers"})` : "";
+          const li = el("li", {}, [
+            el("strong", { text: `${label}: ` }),
+            makeGeneLink(spKey, ogid, oname && oname !== ogid ? `${oname} (${ogid})` : ogid),
+            document.createTextNode(ophrase ? ` — ${ophrase}` : ""),
+            paperSuffix ? el("span", { class: "maize-synth-ortho-papers", text: paperSuffix }) : null,
+          ]);
+          fields.orthologs.append(li);
+        });
       });
       if (rec.ox && Object.keys(rec.ox).length) {
-        speciesOrder.forEach((spKey) => {
+        targetOrder.forEach((spKey) => {
           const extra = rec.ox[spKey];
           if (!extra) return;
           const label = (speciesConfig[spKey] || {}).label || spKey;
@@ -648,36 +594,18 @@
       fields.orthologsSection.hidden = true;
     }
 
-    // Key papers
+    // Key papers (linked title + authors/year/journal + one-sentence summary; no category pills, PMID duplicate, or BibTeX)
     fields.papers.innerHTML = "";
     if (rec.k && rec.k.length) {
       rec.k.forEach((p) => {
-        const [authors, year, title, journal, doi, pmid, category, reason] = p;
+        const [authors, year, title, journal, doi, pmid, , reason] = p;
         const linkHref = doi ? `https://doi.org/${doi}` : (pmid ? `https://pubmed.ncbi.nlm.nih.gov/${pmid}/` : "");
         const titleEl = linkHref
           ? el("a", { class: "maize-synth-paper-title", href: linkHref, target: "_blank", rel: "noopener", text: title || "Untitled" })
           : el("span", { class: "maize-synth-paper-title", text: title || "Untitled" });
-        const bibBtn = el("button", { type: "button", class: "maize-synth-bib-btn", text: "BibTeX" });
-        bibBtn.addEventListener("click", async () => {
-          try {
-            if (navigator.clipboard && navigator.clipboard.writeText) {
-              await navigator.clipboard.writeText(paperBibtex(p));
-              bibBtn.textContent = "Copied";
-              setTimeout(() => { bibBtn.textContent = "BibTeX"; }, 1200);
-            }
-          } catch (_e) {
-            bibBtn.textContent = "Copy failed";
-            setTimeout(() => { bibBtn.textContent = "BibTeX"; }, 1200);
-          }
-        });
         const li = el("li", {}, [
-          category ? el("span", { class: "maize-synth-mini-pill pill-cat", text: category }) : null,
           titleEl,
           document.createTextNode(`. ${authors ? authors + " " : ""}${year ? `(${year}) ` : ""}${journal || ""}`),
-          pmid ? document.createTextNode(" · ") : null,
-          pmid ? el("a", { href: `https://pubmed.ncbi.nlm.nih.gov/${pmid}/`, target: "_blank", rel: "noopener", text: `PMID:${pmid}` }) : null,
-          document.createTextNode(" "),
-          bibBtn,
           reason ? el("span", { class: "maize-synth-paper-reason", text: reason }) : null,
         ]);
         fields.papers.append(li);

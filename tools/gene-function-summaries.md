@@ -10,7 +10,7 @@ Search by gene ID or symbol, keyword/trait, batch gene list (or GWAS BED file), 
 
 <div class="maize-synth-tool" data-baseurl="{{ site.baseurl }}" data-dataurl="https://data.schnablelab.org" data-issue-repo="https://github.com/jschnable/gene-function-data">
   <p class="maize-synth-subtitle">
-    Prioritizing published experimental findings, mutant phenotypes, and cross-species orthologs alongside developmental expression highlights.
+    Prioritizing published experimental findings, mutant phenotypes, and cross-species orthologs.
   </p>
 
   <section class="maize-synth-search">
@@ -208,8 +208,6 @@ Search by gene ID or symbol, keyword/trait, batch gene list (or GWAS BED file), 
       </div>
     </div>
 
-    <div id="maize-synth-model-notes" class="maize-synth-model-notes" hidden></div>
-
     <h3>Function phrase</h3>
     <p id="maize-synth-phrase" class="maize-synth-phrase-lead"></p>
 
@@ -219,11 +217,7 @@ Search by gene ID or symbol, keyword/trait, batch gene list (or GWAS BED file), 
     <h3>Annotation abstract</h3>
     <p id="maize-synth-abstract"></p>
 
-    <div id="maize-synth-expr-section" hidden>
-      <h3>Expression highlights</h3>
-      <div id="maize-synth-expr-bars" class="maize-synth-expr-bars"></div>
-      <div id="maize-synth-expr-tags" class="maize-synth-chips"></div>
-    </div>
+    <p id="maize-synth-model-notes" class="maize-synth-model-note" hidden></p>
 
     <div id="maize-synth-orthologs-section" hidden>
       <h3>Cross-species orthologs</h3>
@@ -254,11 +248,11 @@ Search by gene ID or symbol, keyword/trait, batch gene list (or GWAS BED file), 
   </details>
 
   <details class="maize-synth-downloads">
-    <summary>How to interpret evidence tiers &amp; ortholog badges</summary>
+    <summary>How to interpret evidence tiers</summary>
     <div class="maize-synth-downloads-body">
       <p>Evidence badges summarize the strongest evidence assembled for the gene record as a whole; individual sentences in the annotation abstract may combine focal, ortholog, and expression context. Standard templates (<em>No assembled functional evidence</em>, <em>Transposable element</em>, <em>Non-protein-coding</em>) indicate no functional evidence was assembled in this release, not biological absence.</p>
       <ul>
-        <li><strong>Ortholog tiers:</strong> <em>Syntenic</em> (conserved collinear synteny), <em>Phylogenetic</em> (reconciled 6-species OrthoFinder gene trees), <em>RBH</em> (strict reciprocal best hit), <em>Comparative</em> (translocation rescues &amp; compact co-ortholog sets).</li>
+        <li><strong>Ortholog order:</strong> Cross-species orthologs are listed from most closely related to most distantly related species relative to the focal gene.</li>
         <li><strong>Reproducible links:</strong> &ldquo;Copy link&rdquo; pins the exact release version (<code>?release=...</code>) so links cited in papers or GWAS tables remain stable across future updates.</li>
       </ul>
     </div>
