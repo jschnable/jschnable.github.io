@@ -205,6 +205,8 @@ permalink: /tools/gene-function-summaries/
 
     <p id="maize-synth-model-notes" class="maize-synth-model-note" hidden></p>
 
+    <p id="maize-synth-feedback" class="maize-synth-feedback" hidden></p>
+
     <div id="maize-synth-orthologs-section" hidden>
       <h3>Cross-species orthologs</h3>
       <ul id="maize-synth-orthologs" class="maize-synth-orthologs"></ul>
@@ -213,9 +215,8 @@ permalink: /tools/gene-function-summaries/
     <div id="maize-synth-papers-section" hidden>
       <h3>Relevant papers</h3>
       <ol id="maize-synth-papers" class="maize-synth-papers"></ol>
+      <p id="maize-synth-papers-all" class="maize-synth-papers-all" hidden></p>
     </div>
-
-    <p id="maize-synth-prov" class="maize-synth-prov-footer" hidden></p>
   </section>
 
   <!-- Downloads & AI Agent Access -->

@@ -113,13 +113,14 @@
     geneTitle: $("maize-synth-gene-title"),
     geneMeta: $("maize-synth-gene-meta"),
     modelNotes: $("maize-synth-model-notes"),
+    feedback: $("maize-synth-feedback"),
     phrase: $("maize-synth-phrase"),
     abstract: $("maize-synth-abstract"),
     orthologsSection: $("maize-synth-orthologs-section"),
     orthologs: $("maize-synth-orthologs"),
     papersSection: $("maize-synth-papers-section"),
     papers: $("maize-synth-papers"),
-    prov: $("maize-synth-prov"),
+    papersAll: $("maize-synth-papers-all"),
   };
 
   const kw = {
@@ -323,6 +324,7 @@
           "gene_locations",
           "gene_orthologs",
           "gene_key_papers",
+          "gene_papers",
           "gene_expression_highlights",
           "gene_model_notes",
         ];
@@ -354,8 +356,9 @@
         });
         flatRow.hidden = false;
       }
-      const counts = (metadata.species || []).map((s) => `${s.label} (${s.gene_count.toLocaleString()})`).join(" · ");
-      versionEl.textContent = `Release ${metadata.release_version || ""} (${(metadata.generated_at || "").slice(0, 10)}) · ${counts}`;
+      const relLabel = metadata.release_version || "";
+      const cutoffDate = metadata.literature_cutoff_date || (metadata.generated_at || "").slice(0, 10);
+      versionEl.textContent = `Plant Phenotype Release ${relLabel}${cutoffDate ? ` (Literature Cutoff ${cutoffDate})` : ""}`.trim();
     }
     return metadata;
   }
@@ -498,6 +501,66 @@
     return String(raw || "").trim().replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, "").replace(/^doi:\s*/i, "");
   }
 
+  async function loadAllPrimaryPapers(species, geneId) {
+    const meta = await loadMetadata();
+    const shard = pad(fnv1a(geneId.toLowerCase()) % meta.gene_shards, 3);
+    const data = await fetchJson(`${dataBase}/${species}/papers/${shard}.json.gz`);
+    return data[geneId] || null;
+  }
+
+  function formatNamesUsedNote(namesInPaper, preferredName, geneId) {
+    const raw = String(namesInPaper || "").trim();
+    if (!raw) return "";
+    const normPref = String(preferredName || "").trim().toLowerCase();
+    const normGid = String(geneId || "").trim().toLowerCase();
+    const names = raw.split(/\s*;\s*/).filter(Boolean);
+    const differs = names.some((n) => {
+      const low = n.toLowerCase();
+      return low !== normPref && low !== normGid;
+    });
+    return differs ? `referred to as ${names.join(", ")}` : "";
+  }
+
+  async function downloadPrimaryPapersTsv(species, geneId, preferredName, linkEl, defaultText) {
+    linkEl.textContent = "Preparing TSV...";
+    try {
+      const list = await loadAllPrimaryPapers(species, geneId);
+      if (!list || !list.length) {
+        linkEl.textContent = "No full paper list available";
+        setTimeout(() => { linkEl.textContent = defaultText; }, 2000);
+        return;
+      }
+      const relVer = (metadata && metadata.release_version) || "";
+      const rows = list.map(([authors, year, title, journal, doi, pmid, namesInPaper]) => {
+        const doiVal = cleanDoi(doi);
+        const url = doiVal ? `https://doi.org/${doiVal}` : (pmid ? `https://pubmed.ncbi.nlm.nih.gov/${pmid}/` : "");
+        return [
+          species,
+          geneId,
+          preferredName || geneId,
+          namesInPaper || "",
+          authors || "",
+          year || "",
+          formatJournalName(journal),
+          title || "",
+          doiVal,
+          pmid || "",
+          url,
+          relVer,
+        ];
+      });
+      downloadTsv(
+        `${geneId}_primary_papers.tsv`,
+        ["species", "gene_id", "preferred_name", "names_used_in_paper", "authors", "year", "journal", "title", "doi", "pmid", "url", "release"],
+        rows
+      );
+      linkEl.textContent = defaultText;
+    } catch (_e) {
+      linkEl.textContent = "Download failed — retry";
+      setTimeout(() => { linkEl.textContent = defaultText; }, 2500);
+    }
+  }
+
   async function openGene(species, geneId, pushUrl, expectedSeq) {
     const seq = expectedSeq || ++searchSeq;
     setStatus(statusEl, `Loading ${geneId}...`, "info");
@@ -590,6 +653,16 @@
       }
     }
 
+    // Normal-sized feedback prompt right before cross-species orthologs
+    if (fields.feedback) {
+      fields.feedback.innerHTML = "";
+      fields.feedback.append(
+        document.createTextNode("Something wrong with this summary? "),
+        el("a", { href: flagHref, target: "_blank", rel: "noopener", text: "Tell us." })
+      );
+      fields.feedback.hidden = false;
+    }
+
     // Cross-species orthologs ordered closest-related to most distantly related
     fields.orthologs.innerHTML = "";
     if (rec.o && Object.keys(rec.o).length) {
@@ -625,11 +698,15 @@
       fields.orthologsSection.hidden = true;
     }
 
-    // Key papers (linked title, clean journal name + plain-text doi, body-font summary)
+    // Key papers (linked title, clean journal name + plain-text doi, referred-to-as note if alias differs, body-font summary)
     fields.papers.innerHTML = "";
+    if (fields.papersAll) {
+      fields.papersAll.innerHTML = "";
+      fields.papersAll.hidden = true;
+    }
     if (rec.k && rec.k.length) {
       rec.k.forEach((p) => {
-        const [authors, year, title, journal, doi, pmid, , reason] = p;
+        const [authors, year, title, journal, doi, pmid, , reason, namesInPaper] = p;
         const doiVal = cleanDoi(doi);
         const linkHref = doiVal ? `https://doi.org/${doiVal}` : (pmid ? `https://pubmed.ncbi.nlm.nih.gov/${pmid}/` : "");
         const titleEl = linkHref
@@ -641,31 +718,32 @@
           year ? `(${year})` : "",
           journalShort || "",
         ].filter(Boolean).join(" ");
-        const citeText = citeParts + (doiVal ? `${citeParts ? " · " : ""}doi: ${doiVal}` : "");
+        const aliasNote = formatNamesUsedNote(namesInPaper, rec.n, geneId);
+        const metaTail = [
+          citeParts,
+          doiVal ? `doi: ${doiVal}` : "",
+          aliasNote,
+        ].filter(Boolean).join(" · ");
         const li = el("li", {}, [
           titleEl,
-          citeText ? el("span", { class: "maize-synth-paper-cite", text: `. ${citeText}` }) : null,
+          metaTail ? el("span", { class: "maize-synth-paper-cite", text: `. ${metaTail}` }) : null,
           reason ? el("span", { class: "maize-synth-paper-reason", text: reason }) : null,
         ]);
         fields.papers.append(li);
       });
+      if (fields.papersAll && rec.np > 5) {
+        const dlText = `Download all ${rec.np} primary papers (TSV, with gene names used in each paper)`;
+        const dlLink = el("a", { href: "#", text: dlText });
+        dlLink.addEventListener("click", (ev) => {
+          ev.preventDefault();
+          downloadPrimaryPapersTsv(species, geneId, rec.n || geneId, dlLink, dlText);
+        });
+        fields.papersAll.append(dlLink);
+        fields.papersAll.hidden = false;
+      }
       fields.papersSection.hidden = false;
     } else {
       fields.papersSection.hidden = true;
-    }
-
-    // Subtle provenance footer with quiet Flag issue link
-    if (fields.prov) {
-      const relVer = (metadata && metadata.release_version) || "";
-      const modeTxt = templateTiers.has(rec.e)
-        ? "deterministic standard template"
-        : (rec.r === 2 ? "ortholog-informed summary (Round 2)" : "focal-gene summary (Round 1)");
-      fields.prov.innerHTML = "";
-      fields.prov.append(
-        document.createTextNode(`PlantPheno${relVer ? " " + relVer : ""} · ${modeTxt} · `),
-        el("a", { href: flagHref, target: "_blank", rel: "noopener", text: "Flag issue" })
-      );
-      fields.prov.hidden = false;
     }
 
     geneView = "result";

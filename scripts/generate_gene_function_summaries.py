@@ -259,7 +259,13 @@ def load_names(conn: sqlite3.Connection, species: str, genes: dict[str, dict]) -
     return names
 
 
-def load_key_papers(conn: sqlite3.Connection, species: str, authors: dict[str, dict]) -> dict[str, list]:
+def load_key_papers(
+    conn: sqlite3.Connection,
+    species: str,
+    authors: dict[str, dict],
+    names_by_gene_paper: dict[tuple[str, str, str], str],
+    format_journal_fn,
+) -> dict[str, list]:
     out: dict[str, list] = defaultdict(list)
     for gid, pid, pmid, method, category, reason, title, year, journal, doi in conn.execute(
         "SELECT k.gene_id, k.paper_id, COALESCE(k.pmid, p.pmid, ''), k.method, k.category, k.reason, "
@@ -280,16 +286,18 @@ def load_key_papers(conn: sqlite3.Connection, species: str, authors: dict[str, d
             who = ""
         # Show LLM-written reasons for any LLM method (v1 `luna` OR v2 `hy4_plan`/`luna_low`/`luna_medium`)
         reason_clean = clean(reason) if reason and not str(method or "").startswith("centrality") else ""
+        names_in_paper = names_by_gene_paper.get((species, gid, pid), "")
         out[gid].append(
             [
                 who,
                 year or "",
                 clean(title).rstrip("."),
-                clean(journal),
+                format_journal_fn(journal),
                 clean(doi),
                 str(pmid or ""),
                 category or "",
                 reason_clean,
+                names_in_paper,
             ]
         )
     return out
@@ -516,9 +524,28 @@ def main(argv: list[str] | None = None) -> int:
         pf_records_path = pf_tmp / "records.jsonl"
         pf_fh = pf_records_path.open("w", encoding="utf-8")
 
+    from geneannot_v2.export.release import format_journal_name, load_primary_papers_for_export
+
+    primary_paper_rows, names_by_gene_paper = load_primary_papers_for_export(
+        conn, selected_sp_names, valid_genes, authors
+    )
+    primary_papers_by_gene: dict[tuple[str, str], list] = defaultdict(list)
+    for pr in primary_paper_rows:
+        primary_papers_by_gene[(pr["species"], pr["gene_id"])].append(
+            [
+                pr["authors"],
+                pr["publication_year"],
+                pr["title"],
+                pr["journal"],
+                pr["doi"],
+                pr["pmid"],
+                pr["names_in_paper"],
+            ]
+        )
+
     for c in selected:
         genes = all_genes[c.species]
-        papers = load_key_papers(conn, c.species, authors)
+        papers = load_key_papers(conn, c.species, authors, names_by_gene_paper, format_journal_name)
         for gid, g in genes.items():
             if papers.get(gid):
                 g["k"] = papers[gid]
@@ -535,6 +562,16 @@ def main(argv: list[str] | None = None) -> int:
         for gid, g in genes.items():
             shards[fnv1a(gid.lower()) % GENE_SHARDS][gid] = {k: v for k, v in g.items() if v}
         gene_bytes = sum(write_gz(out / c.key / "genes" / f"{i:03d}.json.gz", recs) for i, recs in shards.items())
+
+        # Lazy-loaded all-primary-paper shards ONLY for genes with >5 primary papers
+        paper_shards: dict[int, dict] = defaultdict(dict)
+        genes_with_all_papers = 0
+        for gid in genes:
+            plist = primary_papers_by_gene.get((c.species, gid))
+            if plist and len(plist) > 5:
+                paper_shards[fnv1a(gid.lower()) % GENE_SHARDS][gid] = plist
+                genes_with_all_papers += 1
+        papers_bytes = sum(write_gz(out / c.key / "papers" / f"{i:03d}.json.gz", recs) for i, recs in paper_shards.items())
 
         # Use the exact same authoritative alias QC & override engine as SQLite/Parquet
         alias_type_labels = {
@@ -645,7 +682,9 @@ def main(argv: list[str] | None = None) -> int:
             "genes_without_chromosome_position": sum(
                 1 for g in genes.values() if not (g.get("l") and chromosome_number(c.species, g["l"][0]) is not None)
             ),
+            "genes_with_all_papers_download": genes_with_all_papers,
             "gene_bytes": gene_bytes,
+            "papers_bytes": papers_bytes,
             "lookup_bytes": lookup_bytes,
             "region_bytes": region_bytes,
             "autocomplete_bytes": ac_bytes,
@@ -653,9 +692,9 @@ def main(argv: list[str] | None = None) -> int:
         meta_species.append(meta)
         print(
             f"{c.label}: {meta['gene_count']:,} genes, {meta['lookup_count']:,} names, "
-            f"{meta['genes_with_key_papers']:,} key papers, {meta['genes_with_orthologs']:,} orthologs, "
-            f"{meta['genes_with_expression']:,} expr; "
-            f"{(gene_bytes + lookup_bytes + region_bytes + ac_bytes) / 1e6:.1f} MB gz",
+            f"{meta['genes_with_key_papers']:,} key papers ({genes_with_all_papers:,} >5-paper TSVs), "
+            f"{meta['genes_with_orthologs']:,} orthologs, {meta['genes_with_expression']:,} expr; "
+            f"{(gene_bytes + papers_bytes + lookup_bytes + region_bytes + ac_bytes) / 1e6:.1f} MB gz",
             flush=True,
         )
 
