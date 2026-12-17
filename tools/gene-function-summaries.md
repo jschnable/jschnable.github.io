@@ -234,17 +234,6 @@ permalink: /tools/gene-function-summaries/
     </div>
   </details>
 
-  <details class="maize-synth-downloads">
-    <summary>How to interpret evidence tiers</summary>
-    <div class="maize-synth-downloads-body">
-      <p>Evidence badges summarize the strongest evidence assembled for the gene record as a whole; individual sentences in the annotation abstract may combine focal, ortholog, and expression context. Standard templates (<em>No assembled functional evidence</em>, <em>Transposable element</em>, <em>Non-protein-coding</em>) indicate no functional evidence was assembled in this release, not biological absence.</p>
-      <ul>
-        <li><strong>Ortholog order:</strong> Cross-species orthologs are listed from most closely related to most distantly related species relative to the focal gene.</li>
-        <li><strong>Reproducible links:</strong> &ldquo;Copy link&rdquo; pins the exact release version (<code>?release=...</code>) so links cited in papers or GWAS tables remain stable across future updates.</li>
-      </ul>
-    </div>
-  </details>
-
   <p id="maize-synth-version" class="maize-synth-version"></p>
 </div>
 
